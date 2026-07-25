@@ -457,6 +457,34 @@
                            VerticalAlignment="Center" Foreground="{DynamicResource TextFillColorPrimaryBrush}" />
               </StackPanel>
               <ItemsControl x:Name="AnimList" />
+
+              <!-- meshes deleted in the 3D view (click a mesh -> Delete); restore from here -->
+              <StackPanel x:Name="ExclSection" Visibility="Collapsed">
+                <Separator Margin="0,16,0,10" />
+                <Grid Margin="0,0,0,4">
+                  <StackPanel Orientation="Horizontal">
+                    <ui:SymbolIcon Symbol="Delete24" FontSize="16" VerticalAlignment="Center" Margin="0,0,8,0"
+                                   Foreground="{DynamicResource TextFillColorPrimaryBrush}" />
+                    <TextBlock Text="{Binding [sec_excluded], Source={x:Static loc:L.I}}" FontWeight="SemiBold" FontSize="13"
+                               VerticalAlignment="Center" Foreground="{DynamicResource TextFillColorPrimaryBrush}" />
+                  </StackPanel>
+                  <ui:Button HorizontalAlignment="Right" Appearance="Secondary" Padding="8,2" FontSize="11" Click="OnRestoreAllMeshes"
+                             Content="{Binding [excl_restore_all], Source={x:Static loc:L.I}}" />
+                </Grid>
+                <TextBlock Text="{Binding [excl_hint], Source={x:Static loc:L.I}}" FontSize="11" Margin="0,0,0,6" TextWrapping="Wrap"
+                           Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                <ItemsControl x:Name="ExclList">
+                  <ItemsControl.ItemTemplate>
+                    <DataTemplate>
+                      <Grid Margin="0,0,0,2">
+                        <TextBlock Text="{Binding Name}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Margin="0,0,34,0" />
+                        <Button Content="✕" Width="24" Height="22" Padding="0" FontSize="11" HorizontalAlignment="Right"
+                                Click="OnRestoreMesh" Tag="{Binding Key}" />
+                      </Grid>
+                    </DataTemplate>
+                  </ItemsControl.ItemTemplate>
+                </ItemsControl>
+              </StackPanel>
             </StackPanel>
           </ui:Card>
 

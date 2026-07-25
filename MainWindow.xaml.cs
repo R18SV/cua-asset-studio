@@ -61,17 +61,23 @@ public partial class MainWindow : FluentWindow
         private bool _sNorm; private double _sHeight = 1.8; private double _sYaw;
         private double _sPX, _sPY, _sPZ; private bool _sFO; private string _sCol = "none";
         private string _sTexT = "full"; private bool _sTexN = true, _sTexS = true, _sTexA, _sPP, _sVC;
+        private string _sExcl = "";
         public bool Dirty => Normalize != _sNorm || Math.Abs(Height - _sHeight) > 1e-9 || Math.Abs(Yaw - _sYaw) > 1e-6
             || Math.Abs(PosX - _sPX) > 1e-9 || Math.Abs(PosY - _sPY) > 1e-9 || Math.Abs(PosZ - _sPZ) > 1e-9 || ForceOpaque != _sFO || MatEdited || Collider != _sCol
-            || TexTarget != _sTexT || TexSlimNormal != _sTexN || TexSlimSpec != _sTexS || TexSlimAlbedo != _sTexA || PingPong != _sPP || VertexColor != _sVC;
+            || TexTarget != _sTexT || TexSlimNormal != _sTexN || TexSlimSpec != _sTexS || TexSlimAlbedo != _sTexA || PingPong != _sPP || VertexColor != _sVC
+            || ExclKey != _sExcl;
         public string DirtyMark => Dirty ? "●" : "";
         public void Touch() => Raise(nameof(DirtyMark));
         public void MarkSaved() { _sNorm = Normalize; _sHeight = Height; _sYaw = Yaw; _sPX = PosX; _sPY = PosY; _sPZ = PosZ; _sFO = ForceOpaque; _sCol = Collider;
-            _sTexT = TexTarget; _sTexN = TexSlimNormal; _sTexS = TexSlimSpec; _sTexA = TexSlimAlbedo; _sPP = PingPong; _sVC = VertexColor; MatEdited = false; Raise(nameof(DirtyMark)); }
+            _sTexT = TexTarget; _sTexN = TexSlimNormal; _sTexS = TexSlimSpec; _sTexA = TexSlimAlbedo; _sPP = PingPong; _sVC = VertexColor; _sExcl = ExclKey; MatEdited = false; Raise(nameof(DirtyMark)); }
 
         // per-material edits from the Advanced editor (material name -> {prop: value}); only edited materials present
         public Dictionary<string, Dictionary<string, object>> MatOverrides { get; } = new();
         public bool MatEdited { get; set; }
+
+        // meshes deleted in the 3D view ("nodeIdx:primIdx" -> display name); excluded from preview + bake
+        public Dictionary<string, string> ExcludedMeshes { get; } = new();
+        public string ExclKey => string.Join(",", ExcludedMeshes.Keys.OrderBy(x => x, StringComparer.Ordinal));
 
         private void Raise(string n) => PropertyChanged?.Invoke(this, new(n));
         public event PropertyChangedEventHandler PropertyChanged;
@@ -358,6 +364,41 @@ public partial class MainWindow : FluentWindow
         {
             ApplyGizmo(type, root);
         }
+        else if (type == "meshExcluded")
+        {
+            // a mesh was deleted in the 3D view; the preview already hid it, just record + refresh the list
+            if (_current != null && root.TryGetProperty("key", out var k) && k.GetString() is string key)
+            {
+                _current.ExcludedMeshes[key] = root.TryGetProperty("name", out var nm) ? nm.GetString() ?? key : key;
+                _current.Touch();
+                RefreshExcludedUI();
+            }
+        }
+    }
+
+    // ---- 3D-view mesh exclusions (Advanced section lists them; ✕ restores) ----
+    private class ExclVM { public string Key { get; set; } public string Name { get; set; } }
+
+    private void RefreshExcludedUI()
+    {
+        var items = _current?.ExcludedMeshes.OrderBy(kv => kv.Key, StringComparer.Ordinal)
+            .Select(kv => new ExclVM { Key = kv.Key, Name = kv.Value }).ToList() ?? new List<ExclVM>();
+        ExclList.ItemsSource = items;
+        ExclSection.Visibility = items.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void OnRestoreMesh(object sender, RoutedEventArgs e)
+    {
+        if (_current == null || sender is not FrameworkElement fe || fe.Tag is not string key) return;
+        _current.ExcludedMeshes.Remove(key);
+        _current.Touch(); RefreshExcludedUI(); SendParams();   // preview re-shows it + re-floors
+    }
+
+    private void OnRestoreAllMeshes(object sender, RoutedEventArgs e)
+    {
+        if (_current == null || _current.ExcludedMeshes.Count == 0) return;
+        _current.ExcludedMeshes.Clear();
+        _current.Touch(); RefreshExcludedUI(); SendParams();
     }
 
     // Transform-gizmo edits from the preview (translate · rotate-yaw · uniform-scale→Height). Mirror the values into the
@@ -427,6 +468,8 @@ public partial class MainWindow : FluentWindow
             vertexColor = g.VertexColor,
             forceOpaque = ForceOpaqueSwitch.IsChecked == true,
             matOverrides = g.MatOverrides,
+            excluded = g.ExcludedMeshes.Keys.ToArray(),
+            uiDel = L.I.T("pick_delete"),
             refobj = RefObjUrl(),
             showRef = RefSwitch.IsChecked == true,
             spin = false,
@@ -451,6 +494,8 @@ public partial class MainWindow : FluentWindow
             vertexColor = _current?.VertexColor == true,
             forceOpaque = ForceOpaqueSwitch.IsChecked == true,
             matOverrides = _current?.MatOverrides,
+            excluded = _current?.ExcludedMeshes.Keys.ToArray() ?? Array.Empty<string>(),
+            uiDel = L.I.T("pick_delete"),
             refobj = RefObjUrl(),
             showRef = RefSwitch.IsChecked == true,
             spin = false,
@@ -596,6 +641,7 @@ public partial class MainWindow : FluentWindow
         public bool vColorResolved { get; set; }
         public int animIndex { get; set; }
         public Dictionary<string, Dictionary<string, object>> matOverrides { get; set; }
+        public Dictionary<string, string> excludedMeshes { get; set; }   // "n:p" -> display name (3D-view deletes)
     }
     private class ProjFile
     {
@@ -648,6 +694,7 @@ public partial class MainWindow : FluentWindow
                     texTarget = g.TexTarget, texSlimNormal = g.TexSlimNormal, texSlimSpec = g.TexSlimSpec, texSlimAlbedo = g.TexSlimAlbedo,
                     pingPong = g.PingPong, vertexColor = g.VertexColor, vColorResolved = g.VColorResolved, animIndex = g.AnimIndex,
                     matOverrides = g.MatOverrides.Count > 0 ? g.MatOverrides : null,
+                    excludedMeshes = g.ExcludedMeshes.Count > 0 ? g.ExcludedMeshes : null,
                 }).ToList(),
             };
             Directory.CreateDirectory(Path.GetDirectoryName(path));
@@ -708,6 +755,8 @@ public partial class MainWindow : FluentWindow
             if (pm.matOverrides != null)
                 foreach (var kv in pm.matOverrides)
                     g.MatOverrides[kv.Key] = kv.Value.ToDictionary(x => x.Key, x => NormJson(x.Value));
+            if (pm.excludedMeshes != null)
+                foreach (var kv in pm.excludedMeshes) g.ExcludedMeshes[kv.Key] = kv.Value;
             g.MarkSaved();
             _glbs.Add(g);
         }
@@ -787,6 +836,7 @@ public partial class MainWindow : FluentWindow
             MatList.ItemsSource = null;   // material editor rebuilt on the model's 'ready'
             _loadingEntry = false;
             UpdateRiskHint();
+            RefreshExcludedUI();
             LoadPreview(g);
         }
     }
@@ -1049,6 +1099,8 @@ public partial class MainWindow : FluentWindow
             var outPath = Path.Combine(outDir, baseName + ".assetbundle");
             var ovr = WriteOverrides(targets);
             SetStatus(L.I.T("converting") + "  " + baseName);
+            // mesh exclusions are per-model; --pack shares one env for all members, so they don't apply here
+            if (targets.Any(t => t.ExcludedMeshes.Count > 0)) errors.Add(L.I.T("excl_pack_note"));
             var (code, tail) = await Task.Run(() => RunEnginePack(targets.Select(t => t.Full).ToList(), outPath, p.Height, p.Normalize, p.Yaw, p.PosX, p.PosY, p.PosZ, p.AnimIndex, p.ForceOpaque, ovr, p.Collider, TexAuxMax(p.TexTarget), TexSlimSet(p), p.PingPong, p.VertexColor));
             if (code == 0 && File.Exists(outPath)) { ok = targets.Count; foreach (var t in targets) { t.Verdict = "✓"; t.MarkSaved(); } }
             else { foreach (var t in targets) t.Verdict = "✗"; errors.Add(tail); }
@@ -1063,10 +1115,11 @@ public partial class MainWindow : FluentWindow
                 var outPath = Path.Combine(outDir, name + ".assetbundle");
                 SetStatus(L.I.T("converting") + "  " + g.Display);
                 var ovr = WriteOverrides(new[] { g });
+                var excl = g.ExcludedMeshes.Count > 0 ? string.Join(",", g.ExcludedMeshes.Keys) : null;
                 // multi-clip model -> --anims packs ALL clips as switchable prefabs; else normal single convert
                 var (code, tail) = g.AnimCount >= 2
-                    ? await Task.Run(() => RunEngineAnims(g.Full, outPath, g.Height, g.Normalize, g.Yaw, g.PosX, g.PosY, g.PosZ, g.ForceOpaque, ovr, g.Collider, TexAuxMax(g.TexTarget), TexSlimSet(g), g.PingPong, g.VertexColor))
-                    : await Task.Run(() => RunEngine(g.Full, name, outPath, g.Height, g.Normalize, g.Yaw, g.PosX, g.PosY, g.PosZ, g.AnimIndex, g.ForceOpaque, ovr, g.Collider, TexAuxMax(g.TexTarget), TexSlimSet(g), g.PingPong, g.VertexColor));
+                    ? await Task.Run(() => RunEngineAnims(g.Full, outPath, g.Height, g.Normalize, g.Yaw, g.PosX, g.PosY, g.PosZ, g.ForceOpaque, ovr, g.Collider, TexAuxMax(g.TexTarget), TexSlimSet(g), g.PingPong, g.VertexColor, excl))
+                    : await Task.Run(() => RunEngine(g.Full, name, outPath, g.Height, g.Normalize, g.Yaw, g.PosX, g.PosY, g.PosZ, g.AnimIndex, g.ForceOpaque, ovr, g.Collider, TexAuxMax(g.TexTarget), TexSlimSet(g), g.PingPong, g.VertexColor, excl));
                 if (code == 0 && File.Exists(outPath)) { ok++; g.Verdict = "✓"; g.MarkSaved(); }
                 else { g.Verdict = "✗"; errors.Add($"{g.Display}: {tail}"); }
                 Progress.Value = (i + 1) * 100.0 / targets.Count;
@@ -1085,7 +1138,7 @@ public partial class MainWindow : FluentWindow
         return useExe || (!string.IsNullOrWhiteSpace(_cfg.glb2cuaScript) && File.Exists(_cfg.glb2cuaScript));
     }
 
-    private ProcessStartInfo NewEnginePsi(bool useExe, double height, bool normalize, double yaw, double px, double py, double pz, int animIndex, bool forceOpaque, string overridesPath, string collider, int texAuxMax, string texSlim, bool pingpong, bool vertexColor)
+    private ProcessStartInfo NewEnginePsi(bool useExe, double height, bool normalize, double yaw, double px, double py, double pz, int animIndex, bool forceOpaque, string overridesPath, string collider, int texAuxMax, string texSlim, bool pingpong, bool vertexColor, string excludePrims = null)
     {
         var psi = new ProcessStartInfo
         {
@@ -1109,6 +1162,7 @@ public partial class MainWindow : FluentWindow
         if (texAuxMax > 0 && !string.IsNullOrEmpty(texSlim)) { psi.Environment["TEX_AUX_MAX"] = texAuxMax.ToString(); psi.Environment["TEX_SLIM"] = texSlim; }
         if (pingpong) psi.Environment["PINGPONG"] = "1";
         if (vertexColor) psi.Environment["VERTEX_COLOR"] = "1";
+        if (!string.IsNullOrEmpty(excludePrims)) psi.Environment["EXCLUDE_PRIMS"] = excludePrims;   // "n:p,n:p" 3D-view deletes
         psi.Environment["PYTHONIOENCODING"] = "utf-8";
         return psi;
     }
@@ -1131,10 +1185,10 @@ public partial class MainWindow : FluentWindow
     }
 
     // single: python glb2cua_mold.py <glb> <name> <out>   (or frozen exe <glb> <name> <out>)
-    private (int, string) RunEngine(string glb, string name, string outPath, double height, bool normalize, double yaw, double px, double py, double pz, int animIndex, bool forceOpaque, string ovr, string collider, int texAuxMax, string texSlim, bool pingpong, bool vertexColor)
+    private (int, string) RunEngine(string glb, string name, string outPath, double height, bool normalize, double yaw, double px, double py, double pz, int animIndex, bool forceOpaque, string ovr, string collider, int texAuxMax, string texSlim, bool pingpong, bool vertexColor, string excludePrims)
     {
         if (!EngineReady(out var useExe)) return (-1, L.I.T("err_engine"));
-        var psi = NewEnginePsi(useExe, height, normalize, yaw, px, py, pz, animIndex, forceOpaque, ovr, collider, texAuxMax, texSlim, pingpong, vertexColor);
+        var psi = NewEnginePsi(useExe, height, normalize, yaw, px, py, pz, animIndex, forceOpaque, ovr, collider, texAuxMax, texSlim, pingpong, vertexColor, excludePrims);
         psi.ArgumentList.Add(glb); psi.ArgumentList.Add(name); psi.ArgumentList.Add(outPath);
         return Run(psi);
     }
@@ -1150,10 +1204,10 @@ public partial class MainWindow : FluentWindow
     }
 
     // --anims: one glb with N clips -> one bundle with N switchable prefabs (VAM "Asset name" switches at runtime)
-    private (int, string) RunEngineAnims(string glb, string outPath, double height, bool normalize, double yaw, double px, double py, double pz, bool forceOpaque, string ovr, string collider, int texAuxMax, string texSlim, bool pingpong, bool vertexColor)
+    private (int, string) RunEngineAnims(string glb, string outPath, double height, bool normalize, double yaw, double px, double py, double pz, bool forceOpaque, string ovr, string collider, int texAuxMax, string texSlim, bool pingpong, bool vertexColor, string excludePrims)
     {
         if (!EngineReady(out var useExe)) return (-1, L.I.T("err_engine"));
-        var psi = NewEnginePsi(useExe, height, normalize, yaw, px, py, pz, 0, forceOpaque, ovr, collider, texAuxMax, texSlim, pingpong, vertexColor);
+        var psi = NewEnginePsi(useExe, height, normalize, yaw, px, py, pz, 0, forceOpaque, ovr, collider, texAuxMax, texSlim, pingpong, vertexColor, excludePrims);
         psi.ArgumentList.Add("--anims"); psi.ArgumentList.Add(outPath); psi.ArgumentList.Add(glb);
         return Run(psi);
     }

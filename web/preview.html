@@ -24,6 +24,13 @@
           cursor:pointer;padding:0 8px}
   #gizmobar button:hover{background:#4a4a4a}
   #gizmobar button.on{background:#5a7ddd;color:#fff}
+  #pickpanel{position:fixed;left:50%;top:12px;transform:translateX(-50%);display:none;align-items:center;gap:10px;
+          background:rgba(32,32,32,0.86);border:1px solid #444;border-radius:8px;padding:6px 10px;
+          font:12px Segoe UI,sans-serif;color:#ddd;backdrop-filter:blur(4px)}
+  #pickpanel #pickName{max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#9ecbff}
+  #pickpanel button{height:26px;border:none;border-radius:5px;background:#a33;color:#fff;cursor:pointer;padding:0 12px}
+  #pickpanel button:hover{background:#c44}
+  #pickpanel .key{color:#888}
 </style>
 <script src="vendor/three.min.js"></script>
 <script src="vendor/GLTFLoader.js"></script>
@@ -39,6 +46,11 @@
   <button data-m="translate" class="on" title="Move (W)">Move</button>
   <button data-m="rotate" title="Rotate yaw (E)">Rotate</button>
   <button data-m="scale" title="Scale uniform (R)">Scale</button>
+</div>
+<div id="pickpanel">
+  <span id="pickName"></span>
+  <button id="pickDelBtn">Delete</button>
+  <span class="key">Del</span>
 </div>
 <div id="player">
   <button id="btnPlay" title="play / pause">⏸</button>
@@ -109,9 +121,17 @@ const personHolder=new THREE.Group(); personHolder.visible=false; scene.add(pers
 let personW=0.5, personLoading=false, personLoaded=false, personUrlWanted=null;
 
 let spin=false, lastNormalize=null;
+// world-space bounds of the VISIBLE meshes only — excluded (deleted) meshes must not drive floor/centering/framing
+function visBoxWorld(root){
+  root.updateMatrixWorld(true);
+  const box=new THREE.Box3(), tb=new THREE.Box3();
+  root.traverse(o=>{ if(o.isMesh&&o.visible&&o!==pickHl){ const ge=o.geometry; if(ge){
+    if(!ge.boundingBox)ge.computeBoundingBox(); tb.copy(ge.boundingBox).applyMatrix4(o.matrixWorld); box.union(tb); } }});
+  return box;
+}
 // fit the camera to the whole scene; near/far scaled to the model so huge/tiny models stay visible
 function frameModel(){
-  const whole=new THREE.Box3(); whole.expandByObject(modelHolder); if(personHolder.visible) whole.expandByObject(personHolder);
+  const whole=visBoxWorld(modelHolder); if(personHolder.visible) whole.expandByObject(personHolder);
   if(whole.isEmpty()) return;
   const c=whole.getCenter(new THREE.Vector3()), s=whole.getSize(new THREE.Vector3());
   const r=Math.max(s.x,s.y,s.z)*0.5||1, d=r/Math.tan(THREE.MathUtils.degToRad(camera.fov)/2)*1.8;
@@ -183,6 +203,97 @@ gizmo.addEventListener('objectChange', ()=>{
   }
 });
 
+// ---- mesh picking / delete (exclude from the bake) ----
+// Click a mesh -> highlight + panel; Delete removes it. Key = "nodeIdx:primIdx" in glTF terms, the SAME
+// numbering the engine walks (enumerate(g.nodes) -> g.meshes[n.mesh].primitives), so preview and bake agree.
+let pickMap=new Map();     // THREE.Mesh -> {key,name}
+let keyToMesh=new Map();   // "n:p" -> THREE.Mesh
+let pickSel=null, pickHl=null, _exclApplied='';
+const pickPanel=document.getElementById('pickpanel'), pickNameEl=document.getElementById('pickName'),
+      pickDelBtn=document.getElementById('pickDelBtn');
+const hlMat=new THREE.MeshBasicMaterial({color:0x5a7ddd,wireframe:true,transparent:true,opacity:0.55,depthTest:false});
+function buildPickMap(gltf, model){
+  pickMap.clear(); keyToMesh.clear();
+  const assoc=gltf.parser&&gltf.parser.associations; if(!assoc) return;
+  const perNode=new Map();   // glTF node index -> renderables in primitive order (traverse = child order)
+  model.traverse(o=>{
+    if(!(o.isMesh||o.isLine||o.isPoints)) return;
+    let a=o, ni=null;
+    while(a){ const as=assoc.get(a); if(as&&as.type==='nodes'){ ni=as.index; break; } a=a.parent; }
+    if(ni==null) return;
+    if(!perNode.has(ni)) perNode.set(ni,[]);
+    perNode.get(ni).push(o);
+  });
+  for(const [ni,list] of perNode) list.forEach((o,pj)=>{
+    if(!o.isMesh) return;   // lines/points hold their pj slot (engine numbering) but aren't pickable
+    const key=ni+':'+pj, name=o.name||('mesh '+key);
+    pickMap.set(o,{key,name}); keyToMesh.set(key,o);
+  });
+  window.__pickCount=pickMap.size; window.__pickKeys=[...keyToMesh.keys()];
+}
+window.__pickInfo=()=>{ return pickSel?pickMap.get(pickSel):null; };
+// re-bake the model-local centering/floor from VISIBLE meshes (exclusions change the bounds), refresh rawSize
+function rebase(){
+  const model=modelHolder.children[0]; if(!model) return;
+  model.position.set(0,0,0); model.updateMatrixWorld(true);
+  const inv=new THREE.Matrix4().copy(model.matrixWorld).invert();
+  const box=new THREE.Box3(), tb=new THREE.Box3(), mm=new THREE.Matrix4();
+  model.traverse(o=>{ if(o.isMesh&&o.visible&&o!==pickHl){ const ge=o.geometry; if(ge){
+    if(!ge.boundingBox)ge.computeBoundingBox();
+    tb.copy(ge.boundingBox).applyMatrix4(mm.multiplyMatrices(inv,o.matrixWorld)); box.union(tb); } }});
+  if(box.isEmpty()){ rawSize.set(1,1,1); return; }
+  const c=box.getCenter(new THREE.Vector3());
+  model.position.set(-c.x, -box.min.y, -c.z);
+  rawSize=box.getSize(new THREE.Vector3());
+}
+function clearPickSel(){
+  if(pickHl&&pickHl.parent) pickHl.parent.remove(pickHl);
+  pickHl=null; pickSel=null; pickPanel.style.display='none';
+}
+function setPickSel(mesh){
+  clearPickSel(); if(!mesh) return;
+  pickSel=mesh;
+  pickHl=mesh.isSkinnedMesh?new THREE.SkinnedMesh(mesh.geometry,hlMat):new THREE.Mesh(mesh.geometry,hlMat);
+  if(mesh.isSkinnedMesh){ pickHl.bind(mesh.skeleton, mesh.bindMatrix); pickHl.frustumCulled=false; }
+  pickHl.raycast=function(){};
+  mesh.add(pickHl);
+  const info=pickMap.get(mesh);
+  pickNameEl.textContent=(info&&info.name)||mesh.name||'mesh';
+  pickPanel.style.display='flex';
+}
+function deleteSel(){
+  if(!pickSel||!window.__opts) return;
+  const info=pickMap.get(pickSel); if(!info) return;
+  const list=window.__opts.excluded=(window.__opts.excluded||[]);
+  if(!list.includes(info.key)) list.push(info.key);
+  post({type:'meshExcluded', key:info.key, name:info.name, count:list.length});
+  clearPickSel();
+  applyParams(window.__opts);   // hides it, re-floors/centers from the remaining meshes
+}
+pickDelBtn.onclick=deleteSel;
+const _ray=new THREE.Raycaster(), _rpt=new THREE.Vector2();
+let _pickDown=null;
+renderer.domElement.addEventListener('pointerdown',e=>{ if(e.button===0) _pickDown=[e.clientX,e.clientY]; });
+renderer.domElement.addEventListener('pointerup',e=>{
+  if(e.button!==0||!_pickDown) return;
+  const dx=e.clientX-_pickDown[0], dy=e.clientY-_pickDown[1]; _pickDown=null;
+  window.__lastPickDebug={drag:dx*dx+dy*dy>25, gAxis:gizmo.axis||null, gDrag:!!gizmo.dragging, hits:-1};
+  if(dx*dx+dy*dy>25) return;                 // it was a camera drag, not a click
+  if(gizmo.dragging||gizmo.axis) return;     // clicking/dragging a gizmo handle
+  if(!haveModel) return;
+  _rpt.x=(e.clientX/innerWidth)*2-1; _rpt.y=-(e.clientY/innerHeight)*2+1;
+  _ray.setFromCamera(_rpt,camera);
+  const hits=_ray.intersectObjects(modelHolder.children,true)
+    .filter(h=>h.object.isMesh&&h.object.visible&&pickMap.has(h.object));
+  window.__lastPickDebug.hits=hits.length;
+  setPickSel(hits.length?hits[0].object:null);
+});
+addEventListener('keydown',e=>{
+  if(/^(input|textarea|select)$/i.test((e.target&&e.target.tagName)||'')) return;
+  if(e.key==='Delete') deleteSel();
+  else if(e.key==='Escape') clearPickSel();
+});
+
 function loadPersonRef(url, cb){
   if(personLoaded){ if(cb)cb(); return; }
   if(personLoading){ personUrlWanted=url; return; }
@@ -203,6 +314,7 @@ function applyParams(p){
   const normalize=!!p.normalize, TH=parseFloat(p.height||0)||0, yaw=(parseFloat(p.yaw||0)||0)*Math.PI/180;
   const showRef=!!p.showRef;            // explicit toggle; p.refobj is just the URL to lazy-load when shown
   spin=!!p.spin;
+  if(p.uiDel) pickDelBtn.textContent=p.uiDel;   // localized "Delete" label from the host
   if(mixer && p.pingpong!=null){ animPing=!!p.pingpong; if(action) action.setLoop(animPing?THREE.LoopPingPong:THREE.LoopRepeat, Infinity); }
   if(mixer && p.animIndex!=null) setClip(parseInt(p.animIndex)||0);   // clip selection (also drives the bake)
   // Force-opaque (Advanced "try auto-fix"): render all materials solid, matching the FORCE_OPAQUE bake
@@ -225,13 +337,24 @@ function applyParams(p){
     else if(o.cutoff!=null && x.alphaTest>0) x.alphaTest=+o.cutoff;
     x.needsUpdate=true; }
 
+  // mesh exclusions (3D-view delete): hide them, and re-bake centering/floor when the set changes
+  const excl=new Set(p.excluded||[]);
+  keyToMesh.forEach((mesh,key)=>{ mesh.visible=!excl.has(key); });
+  const exSig=[...excl].sort().join(',');
+  if(exSig!==_exclApplied){
+    _exclApplied=exSig;
+    if(pickSel){ const pi=pickMap.get(pickSel); if(pi&&excl.has(pi.key)) clearPickSel(); }
+    rebase();
+  }
+
   const px=parseFloat(p.posX||0)||0, py=parseFloat(p.posY||0)||0, pz=parseFloat(p.posZ||0)||0;
   modelHolder.scale.setScalar(1); modelHolder.rotation.set(0,0,0); modelHolder.position.set(0,0,0);
   let scl=1; if(normalize && TH>0 && rawSize.y>0) scl=TH/rawSize.y;
   modelHolder.scale.setScalar(scl);
   modelHolder.rotation.y=yaw;
   modelHolder.updateMatrixWorld(true);
-  let box=new THREE.Box3().setFromObject(modelHolder);
+  let box=visBoxWorld(modelHolder);
+  if(box.isEmpty()) box=new THREE.Box3().setFromObject(modelHolder);   // safety: never center on an empty box
   const c=box.getCenter(new THREE.Vector3());
   // center XZ + floor at origin, then apply the user's position offset (relative to 0,0,0).
   // X is negated so the preview matches VAM's convention (VAM +X moves screen-left); engine bake is already correct.
@@ -258,10 +381,11 @@ function applyParams(p){
 
   if(lastMeta){
     const w=lastMeta.warns&&lastMeta.warns.length?` <span class="warn">⚠ ${lastMeta.warns.join(' · ')}</span>`:'';
+    const exN=excl.size;
     hud.innerHTML=`${lastMeta.model}<br>aabb ${rawSize.x.toFixed(2)} × ${rawSize.y.toFixed(2)} × ${rawSize.z.toFixed(2)} m`
       +`   ${normalize?('→ '+(rawSize.y*scl).toFixed(2)+' m'):'(real size)'}   yaw ${(yaw*180/Math.PI).toFixed(0)}°`
       +`${(px||py||pz)?`   pos ${px}, ${py}, ${pz}`:''}`
-      +`<br>meshes ${lastMeta.meshes} · materials ${lastMeta.materials.length} · anims ${lastMeta.anims.length}${w}`;
+      +`<br>meshes ${lastMeta.meshes}${exN?` <span class="warn">(−${exN})</span>`:''} · materials ${lastMeta.materials.length} · anims ${lastMeta.anims.length}${w}`;
   }
   window.__applied=(window.__applied||0)+1;
   window.__refCount=personHolder.visible?personHolder.children.length:0;
@@ -273,15 +397,19 @@ function loadModel(opts){
   hud.textContent='loading…';
   const onGltf=(gltf)=>{
     if(myGen!==gen) return;                       // a newer load superseded this one
-    // clear previous model
+    // clear previous model + any pick selection on it
+    clearPickSel();
     for(let i=modelHolder.children.length-1;i>=0;i--){ const ch=modelHolder.children[i];
       modelHolder.remove(ch); ch.traverse(o=>{ if(o.geometry)o.geometry.dispose(); }); }
     const model=gltf.scene;
-    const b=new THREE.Box3().setFromObject(model); rawSize=b.getSize(new THREE.Vector3());
-    // bake model so holder-local origin = model centered on floor at native scale
-    const c=b.getCenter(new THREE.Vector3());
-    model.position.x-=c.x; model.position.z-=c.z; model.position.y-=b.min.y;
     modelHolder.add(model); haveModel=true; empty.style.display='none';
+    // map meshes to glTF (node,primitive) so 3D-view deletes speak the engine's numbering, then apply
+    // any saved exclusions and bake centering/floor + rawSize from the REMAINING meshes (rebase)
+    buildPickMap(gltf, model);
+    const excl0=new Set(opts.excluded||[]);
+    keyToMesh.forEach((mesh,key)=>{ mesh.visible=!excl0.has(key); });
+    _exclApplied=[...excl0].sort().join(',');
+    rebase();
 
     // animation: auto-play the first (or selected) clip, reveal the player bar
     stopAnim();
@@ -347,9 +475,11 @@ if(host){
     if(d.cmd==='load') loadModel(d);
     else if(d.cmd==='nav'){ /* mapping already applied above; nothing else to do */ }
     else if(d.cmd==='params'){ if(window.__opts){ Object.assign(window.__opts,d); applyParams(window.__opts); } }
-    else if(d.cmd==='clear'){ stopAnim(); for(let i=modelHolder.children.length-1;i>=0;i--)modelHolder.remove(modelHolder.children[i]);
+    else if(d.cmd==='clear'){ stopAnim(); clearPickSel(); pickMap.clear(); keyToMesh.clear();
+      for(let i=modelHolder.children.length-1;i>=0;i--)modelHolder.remove(modelHolder.children[i]);
       haveModel=false; personHolder.visible=false; empty.style.display='flex'; hud.textContent=''; refreshGizmo(); }
-    else if(d.cmd==='toobig'){ stopAnim(); for(let i=modelHolder.children.length-1;i>=0;i--)modelHolder.remove(modelHolder.children[i]);
+    else if(d.cmd==='toobig'){ stopAnim(); clearPickSel(); pickMap.clear(); keyToMesh.clear();
+      for(let i=modelHolder.children.length-1;i>=0;i--)modelHolder.remove(modelHolder.children[i]);
       haveModel=false; personHolder.visible=false; empty.style.display='flex'; hud.innerHTML='<span class="warn">'+(d.msg||'too large for live preview')+'</span>'; refreshGizmo(); }
   });
   post({type:'host-ready'});
