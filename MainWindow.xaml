@@ -28,6 +28,8 @@
         <StackPanel Orientation="Horizontal">
           <TextBlock Text="ASSET CUA STUDIO" FontSize="24" FontWeight="Bold"
                      Foreground="{DynamicResource TextFillColorPrimaryBrush}" />
+          <TextBlock Text="v1.3" FontSize="12" VerticalAlignment="Bottom" Margin="8,0,0,4"
+                     Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
           <TextBlock Text="by Shadow Venom" FontSize="12" VerticalAlignment="Bottom" Margin="10,0,0,4"
                      Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
         </StackPanel>
