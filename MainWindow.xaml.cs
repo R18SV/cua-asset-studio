@@ -18,6 +18,14 @@ namespace AssetCuaStudio;
 
 public partial class MainWindow : FluentWindow
 {
+    // snapshot of the 3D-view-editable state (gizmo transform + mesh exclusions) for undo/redo
+    public class EditState
+    {
+        public bool Normalize;
+        public double Height, Yaw, PosX, PosY, PosZ;
+        public Dictionary<string, string> Excluded = new();
+    }
+
     public class GlbEntry : INotifyPropertyChanged
     {
         public string Full { get; set; }
@@ -78,6 +86,10 @@ public partial class MainWindow : FluentWindow
         // meshes deleted in the 3D view ("nodeIdx:primIdx" -> display name); excluded from preview + bake
         public Dictionary<string, string> ExcludedMeshes { get; } = new();
         public string ExclKey => string.Join(",", ExcludedMeshes.Keys.OrderBy(x => x, StringComparer.Ordinal));
+
+        // per-model undo/redo of 3D-view edits (transform + mesh deletes); in-memory only, not saved
+        public List<EditState> UndoStack { get; } = new();
+        public List<EditState> RedoStack { get; } = new();
 
         private void Raise(string n) => PropertyChanged?.Invoke(this, new(n));
         public event PropertyChangedEventHandler PropertyChanged;
@@ -369,11 +381,85 @@ public partial class MainWindow : FluentWindow
             // a mesh was deleted in the 3D view; the preview already hid it, just record + refresh the list
             if (_current != null && root.TryGetProperty("key", out var k) && k.GetString() is string key)
             {
+                PushUndo(_current);
                 _current.ExcludedMeshes[key] = root.TryGetProperty("name", out var nm) ? nm.GetString() ?? key : key;
                 _current.Touch();
                 RefreshExcludedUI();
             }
         }
+        else if (type == "editBegin")
+        {
+            // a gizmo drag gesture starts: snapshot once (one undo step per gesture, not per frame)
+            if (_current != null) PushUndo(_current);
+            _gizmoEditing = true;
+        }
+        else if (type == "editEnd") _gizmoEditing = false;
+        else if (type == "undo") DoUndo();
+        else if (type == "redo") DoRedo();
+    }
+
+    // ---- undo/redo of 3D-view edits (per model; transform + mesh exclusions) ----
+    private bool _gizmoEditing;                          // between editBegin/editEnd: panel write-backs don't re-push
+    private DateTime _lastParamPush = DateTime.MinValue; // coalesces slider/box edit bursts into one undo step
+
+    private static EditState Capture(GlbEntry g) => new()
+    {
+        Normalize = g.Normalize, Height = g.Height, Yaw = g.Yaw,
+        PosX = g.PosX, PosY = g.PosY, PosZ = g.PosZ,
+        Excluded = new Dictionary<string, string>(g.ExcludedMeshes),
+    };
+
+    private void PushUndo(GlbEntry g)
+    {
+        g.UndoStack.Add(Capture(g));
+        if (g.UndoStack.Count > 50) g.UndoStack.RemoveAt(0);
+        g.RedoStack.Clear();
+        UpdateUndoUI();
+    }
+
+    private void DoUndo()
+    {
+        var g = _current; if (g == null || g.UndoStack.Count == 0) return;
+        g.RedoStack.Add(Capture(g));
+        var s = g.UndoStack[g.UndoStack.Count - 1]; g.UndoStack.RemoveAt(g.UndoStack.Count - 1);
+        ApplyState(g, s);
+    }
+
+    private void DoRedo()
+    {
+        var g = _current; if (g == null || g.RedoStack.Count == 0) return;
+        g.UndoStack.Add(Capture(g));
+        var s = g.RedoStack[g.RedoStack.Count - 1]; g.RedoStack.RemoveAt(g.RedoStack.Count - 1);
+        ApplyState(g, s);
+    }
+
+    private void ApplyState(GlbEntry g, EditState s)
+    {
+        g.Normalize = s.Normalize; g.Height = s.Height; g.Yaw = s.Yaw;
+        g.PosX = s.PosX; g.PosY = s.PosY; g.PosZ = s.PosZ;
+        g.ExcludedMeshes.Clear();
+        foreach (var kv in s.Excluded) g.ExcludedMeshes[kv.Key] = kv.Value;
+        _loadingEntry = true;   // mirror into the panel without re-triggering write-backs
+        try
+        {
+            NormalizeCheck.IsChecked = g.Normalize; HeightBox.IsEnabled = g.Normalize; HeightBox.Value = g.Height;
+            YawSlider.Value = g.Yaw; if (YawVal != null) YawVal.Text = ((int)Math.Round(g.Yaw)) + "°";
+            PosXBox.Value = g.PosX; PosYBox.Value = g.PosY; PosZBox.Value = g.PosZ;
+        }
+        finally { _loadingEntry = false; }
+        g.Touch(); RefreshExcludedUI(); SendParams(); UpdateUndoUI();
+        _lastParamPush = DateTime.MinValue;   // the next panel edit starts a fresh undo step
+    }
+
+    private void UpdateUndoUI()
+    {
+        var core = Web?.CoreWebView2; if (core == null || !_webReady) return;
+        try
+        {
+            core.PostWebMessageAsString(JsonSerializer.Serialize(new
+            { cmd = "undoState", canUndo = _current?.UndoStack.Count > 0, canRedo = _current?.RedoStack.Count > 0 }));
+        }
+        catch { }
     }
 
     // ---- 3D-view mesh exclusions (Advanced section lists them; ✕ restores) ----
@@ -390,6 +476,7 @@ public partial class MainWindow : FluentWindow
     private void OnRestoreMesh(object sender, RoutedEventArgs e)
     {
         if (_current == null || sender is not FrameworkElement fe || fe.Tag is not string key) return;
+        PushUndo(_current);
         _current.ExcludedMeshes.Remove(key);
         _current.Touch(); RefreshExcludedUI(); SendParams();   // preview re-shows it + re-floors
     }
@@ -397,6 +484,7 @@ public partial class MainWindow : FluentWindow
     private void OnRestoreAllMeshes(object sender, RoutedEventArgs e)
     {
         if (_current == null || _current.ExcludedMeshes.Count == 0) return;
+        PushUndo(_current);
         _current.ExcludedMeshes.Clear();
         _current.Touch(); RefreshExcludedUI(); SendParams();
     }
@@ -837,6 +925,8 @@ public partial class MainWindow : FluentWindow
             _loadingEntry = false;
             UpdateRiskHint();
             RefreshExcludedUI();
+            _lastParamPush = DateTime.MinValue;   // don't coalesce edits across model switches
+            UpdateUndoUI();                       // reflect this model's own undo/redo stacks
             LoadPreview(g);
         }
     }
@@ -845,6 +935,19 @@ public partial class MainWindow : FluentWindow
     private void WriteCurrentParams()
     {
         if (_current == null) return;
+        // undo snapshot BEFORE overwriting; bursts (slider drags) coalesce into one step. Gizmo drags
+        // already pushed one snapshot per gesture (editBegin), so skip while a drag is live.
+        bool changed = _current.Normalize != (NormalizeCheck.IsChecked == true)
+            || Math.Abs(_current.Height - (HeightBox.Value ?? 1.8)) > 1e-9
+            || Math.Abs(_current.Yaw - YawSlider.Value) > 1e-6
+            || Math.Abs(_current.PosX - (PosXBox.Value ?? 0)) > 1e-9
+            || Math.Abs(_current.PosY - (PosYBox.Value ?? 0)) > 1e-9
+            || Math.Abs(_current.PosZ - (PosZBox.Value ?? 0)) > 1e-9;
+        if (changed && !_gizmoEditing)
+        {
+            if ((DateTime.Now - _lastParamPush).TotalMilliseconds > 800) PushUndo(_current);
+            _lastParamPush = DateTime.Now;
+        }
         _current.Normalize = NormalizeCheck.IsChecked == true;
         _current.Height = HeightBox.Value ?? 1.8;
         _current.Yaw = YawSlider.Value;
