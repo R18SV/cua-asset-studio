@@ -28,7 +28,7 @@
         <StackPanel Orientation="Horizontal">
           <TextBlock Text="ASSET CUA STUDIO" FontSize="24" FontWeight="Bold"
                      Foreground="{DynamicResource TextFillColorPrimaryBrush}" />
-          <TextBlock Text="v1.3" FontSize="12" VerticalAlignment="Bottom" Margin="8,0,0,4"
+          <TextBlock Text="v1.4" FontSize="12" VerticalAlignment="Bottom" Margin="8,0,0,4"
                      Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
           <TextBlock Text="by Shadow Venom" FontSize="12" VerticalAlignment="Bottom" Margin="10,0,0,4"
                      Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
@@ -146,7 +146,7 @@
                               VerticalAlignment="Center" Margin="0,0,6,0" />
                     <TextBlock Grid.Column="1" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Text="{Binding Display}" />
                     <TextBlock Grid.Column="2" VerticalAlignment="Center" FontSize="13" Margin="6,0,2,0" Foreground="#FFCC66"
-                               ToolTip="unsaved changes" Text="{Binding DirtyMark}" />
+                               ToolTip="{Binding [unsaved_changes], Source={x:Static loc:L.I}}" Text="{Binding DirtyMark}" />
                     <TextBlock Grid.Column="3" VerticalAlignment="Center" FontSize="11" Margin="4,0,4,0"
                                Foreground="{DynamicResource TextFillColorSecondaryBrush}" Text="{Binding Verdict}" />
                     <ui:Button Grid.Column="4" Content="✕" Padding="7,1" FontSize="11" Appearance="Secondary"
@@ -259,6 +259,18 @@
                                  Checked="OnPingPongChanged" Unchecked="OnPingPongChanged" />
               </Grid>
 
+              <!-- morph-target (blendshape) animation: only shown for models that actually have it -->
+              <Grid x:Name="BsRow" Margin="0,12,0,0" Visibility="Collapsed">
+                <StackPanel Margin="0,0,46,0">
+                  <TextBlock Text="{Binding [bs_anim], Source={x:Static loc:L.I}}"
+                             Foreground="{DynamicResource TextFillColorPrimaryBrush}" />
+                  <TextBlock Text="{Binding [bs_anim_hint], Source={x:Static loc:L.I}}" FontSize="11" TextWrapping="Wrap"
+                             Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                </StackPanel>
+                <ui:ToggleSwitch x:Name="BsSwitch" HorizontalAlignment="Right" VerticalAlignment="Center"
+                                 Checked="OnBlendshapeChanged" Unchecked="OnBlendshapeChanged" />
+              </Grid>
+
               <Grid x:Name="VColorRow" Margin="0,12,0,0" Visibility="Collapsed">
                 <StackPanel Margin="0,0,46,0">
                   <TextBlock Text="{Binding [vcolor], Source={x:Static loc:L.I}}"
@@ -326,6 +338,35 @@
                       Background="#33FF6B6B" BorderBrush="#FF6B6B" BorderThickness="1">
                 <TextBlock x:Name="ColliderWarnText" FontSize="11" TextWrapping="Wrap" Foreground="#FFB3B3" />
               </Border>
+
+              <!-- per-object colliders set in the 3D view. The dropdown above becomes the DEFAULT for anything
+                   not listed here; this list is the only place the exceptions live, so there is one rule. -->
+              <StackPanel x:Name="ColMapSection" Visibility="Collapsed" Margin="0,10,0,0">
+                <Grid Margin="0,0,0,4">
+                  <TextBlock Text="{Binding [colmap_title], Source={x:Static loc:L.I}}" FontWeight="SemiBold" FontSize="12"
+                             VerticalAlignment="Center" Foreground="{DynamicResource TextFillColorPrimaryBrush}" />
+                  <ui:Button HorizontalAlignment="Right" Appearance="Secondary" Padding="8,2" FontSize="11" Click="OnClearColliderMap"
+                             Content="{Binding [colmap_clear], Source={x:Static loc:L.I}}" />
+                </Grid>
+                <TextBlock Text="{Binding [colmap_hint], Source={x:Static loc:L.I}}" FontSize="11" Margin="0,0,0,4" TextWrapping="Wrap"
+                           Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                <TextBlock x:Name="ColMapBudget" FontSize="11" Margin="0,0,0,6" TextWrapping="Wrap"
+                           Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                <ItemsControl x:Name="ColMapList">
+                  <ItemsControl.ItemTemplate>
+                    <DataTemplate>
+                      <Grid Margin="0,0,0,2">
+                        <TextBlock VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Margin="0,0,34,0">
+                          <Run Text="{Binding Name, Mode=OneWay}" />
+                          <Run Text="{Binding Mode, Mode=OneWay}" Foreground="#8FD4A0" FontWeight="SemiBold" />
+                        </TextBlock>
+                        <Button Content="✕" Width="24" Height="22" Padding="0" FontSize="11" HorizontalAlignment="Right"
+                                Click="OnClearColliderOne" Tag="{Binding Key}" />
+                      </Grid>
+                    </DataTemplate>
+                  </ItemsControl.ItemTemplate>
+                </ItemsControl>
+              </StackPanel>
 
               <Separator Margin="0,16,0,10" />
               <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
@@ -503,6 +544,19 @@
                   Background="#3366CCFF" BorderBrush="#66CCFF" BorderThickness="1">
             <TextBlock Text="{Binding [vcolor_auto], Source={x:Static loc:L.I}}" FontSize="12" TextWrapping="Wrap"
                        Foreground="#9FD8FF" />
+          </Border>
+
+          <!-- real-size sanity: a cm-authored glb loads as a 200 m object and reads as "empty" in VAM -->
+          <Border x:Name="SizeHint" Margin="0,12,0,0" Padding="10,7" CornerRadius="6" Visibility="Collapsed"
+                  Background="#33FFA640" BorderBrush="#FFA640" BorderThickness="1">
+            <TextBlock x:Name="SizeHintText" FontSize="12" TextWrapping="Wrap" Foreground="#FFD9A0" />
+          </Border>
+
+          <!-- morph-target animation: three.js plays it, the engine can't bake it. Say so BEFORE the export,
+               not after — the preview showing movement is otherwise a promise the bundle won't keep. -->
+          <Border x:Name="MorphHint" Margin="0,12,0,0" Padding="10,7" CornerRadius="6" Visibility="Collapsed"
+                  Background="#33FFA640" BorderBrush="#FFA640" BorderThickness="1">
+            <TextBlock x:Name="MorphHintText" FontSize="12" TextWrapping="Wrap" Foreground="#FFD9A0" />
           </Border>
         </StackPanel>
         </ScrollViewer>

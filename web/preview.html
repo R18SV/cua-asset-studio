@@ -31,10 +31,20 @@
   #pickpanel{position:fixed;left:50%;top:12px;transform:translateX(-50%);display:none;align-items:center;gap:10px;
           background:rgba(32,32,32,0.86);border:1px solid #444;border-radius:8px;padding:6px 10px;
           font:12px Segoe UI,sans-serif;color:#ddd;backdrop-filter:blur(4px)}
-  #pickpanel #pickName{max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#9ecbff}
+  #pickpanel #pickName{max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#9ecbff}
   #pickpanel button{height:26px;border:none;border-radius:5px;background:#a33;color:#fff;cursor:pointer;padding:0 12px}
   #pickpanel button:hover{background:#c44}
   #pickpanel .key{color:#888}
+  #pickpanel .sep{width:1px;background:#444;align-self:stretch;margin:0 2px}
+  #pickpanel .stat{color:#aaa;white-space:nowrap}
+  #pickpanel .stat b{color:#ddd;font-weight:600}
+  /* the selected unit is whatever the source glb happens to contain — a chair, or every steel beam in the
+     building merged into one. Showing tris + material is what tells the user which one they just clicked. */
+  #pickpanel #pickMat{color:#c9a6e8;max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+          cursor:pointer;text-decoration:underline dotted}
+  #pickpanel #pickMat:hover{color:#e3c8ff}
+  #pickpanel select{height:26px;background:#3a3a3a;color:#ddd;border:1px solid #555;border-radius:5px;padding:0 4px}
+  #pickpanel label{color:#aaa}
 </style>
 <script src="vendor/three.min.js"></script>
 <script src="vendor/GLTFLoader.js"></script>
@@ -53,9 +63,23 @@
   <button data-m="translate" class="on" title="Move (W)">Move</button>
   <button data-m="rotate" title="Rotate yaw (E)">Rotate</button>
   <button data-m="scale" title="Scale uniform (R)">Scale</button>
+  <span class="div"></span>
+  <button id="btnColView" title="Show colliders (C) — green = exact mesh, amber = convex, blue = box">Collider</button>
 </div>
 <div id="pickpanel">
   <span id="pickName"></span>
+  <span class="stat"><b id="pickTris">0</b> <span id="pickTrisLbl">tris</span></span>
+  <span id="pickMat" title="Edit this material in the Advanced panel"></span>
+  <span class="sep"></span>
+  <label for="pickCol" id="pickColLbl">Collider</label>
+  <select id="pickCol">
+    <option value="">(default)</option>
+    <option value="none">none</option>
+    <option value="box">box</option>
+    <option value="convex">convex</option>
+    <option value="mesh">mesh (exact)</option>
+  </select>
+  <span class="sep"></span>
   <button id="pickDelBtn">Delete</button>
   <span class="key">Del</span>
 </div>
@@ -110,6 +134,10 @@ let matByName={};   // material name -> three material (for per-material live ed
 // animation: auto-play on load; player bar (play/pause/reset) shown only when the model has clips
 const clock=new THREE.Clock();
 let mixer=null, animClips=[], action=null, animPlaying=false, animSel=0, animPing=false;
+// morph-target animation is previewed-but-not-baked territory: morphOnly = the clip has NOTHING the engine
+// can bake, morphDropped = how many weight tracks were stripped so the preview matches the bake.
+let morphOnly=false, morphDropped=0, srcClips=[], useMorph=false, _morphApplied=null;
+let uiLoading='loading…'; window.__ui=()=>({loading:uiLoading});
 const playerEl=document.getElementById('player'), btnPlay=document.getElementById('btnPlay');
 function stopAnim(){ if(mixer){ mixer.stopAllAction(); mixer=null; } action=null; animClips=[]; animPlaying=false; animSel=0; playerEl.style.display='none'; }
 function setClip(i){
@@ -120,6 +148,28 @@ function setClip(i){
   animSel=ni; action=mixer.clipAction(animClips[ni]); action.paused=!animPlaying;
   action.setLoop(animPing?THREE.LoopPingPong:THREE.LoopRepeat, Infinity); action.play();
   document.getElementById('animName').textContent=(animClips[ni].name||('clip '+ni))+(animClips.length>1?`  ·  ${ni+1}/${animClips.length}`:'');
+}
+// Rebuild the playable clip set for the current blendshape setting. Morph-weight tracks are stripped when
+// the bake will not carry them, so "what moves here" always equals "what moves in VAM".
+function rebuildClips(withMorph, wantIdx){
+  if(_morphApplied===withMorph) return;
+  _morphApplied=withMorph; useMorph=withMorph;
+  stopAnim();
+  morphOnly=false; morphDropped=0;
+  if(!srcClips.length){ playerEl.style.display='none'; return; }
+  animClips=srcClips.map(c=>{
+    if(withMorph) return c;
+    const keep=c.tracks.filter(t=>!/\.morphTargetInfluences$/.test(t.name));
+    morphDropped+=c.tracks.length-keep.length;
+    return keep.length===c.tracks.length ? c : new THREE.AnimationClip(c.name, c.duration, keep);
+  });
+  morphOnly=animClips.every(c=>c.tracks.length===0);
+  if(morphOnly){ animClips=[]; playerEl.style.display='none'; return; }
+  const model=modelHolder.children[0]; if(!model) return;
+  mixer=new THREE.AnimationMixer(model);
+  animPlaying=true; animSel=-1; btnPlay.textContent='⏸'; playerEl.style.display='flex';
+  setClip(wantIdx||0);
+  clock.getDelta();
 }
 btnPlay.onclick=()=>{ if(!action)return; animPlaying=!animPlaying; action.paused=!animPlaying; btnPlay.textContent=animPlaying?'⏸':'▶'; };
 document.getElementById('btnReset').onclick=()=>{ if(mixer) mixer.setTime(0); };
@@ -228,7 +278,11 @@ let pickMap=new Map();     // THREE.Mesh -> {key,name}
 let keyToMesh=new Map();   // "n:p" -> THREE.Mesh
 let pickSel=null, pickHl=null, _exclApplied='';
 const pickPanel=document.getElementById('pickpanel'), pickNameEl=document.getElementById('pickName'),
-      pickDelBtn=document.getElementById('pickDelBtn');
+      pickDelBtn=document.getElementById('pickDelBtn'), pickTrisEl=document.getElementById('pickTris'),
+      pickMatEl=document.getElementById('pickMat'), pickColEl=document.getElementById('pickCol');
+// Per-object collider: "n:p" -> none|box|convex|mesh. Absent key = fall back to the global mode, exactly as
+// the engine resolves it (_COLMAP.get(key, COLLIDER)) — one rule, implemented once on each side.
+let colMap={}, colGlobal='none', _colSig='', colView=false, colGroup=null;
 const hlMat=new THREE.MeshBasicMaterial({color:0x5a7ddd,wireframe:true,transparent:true,opacity:0.55,depthTest:false});
 function buildPickMap(gltf, model){
   pickMap.clear(); keyToMesh.clear();
@@ -268,6 +322,14 @@ function clearPickSel(){
   if(pickHl&&pickHl.parent) pickHl.parent.remove(pickHl);
   pickHl=null; pickSel=null; pickPanel.style.display='none';
 }
+function meshTris(mesh){
+  const ge=mesh.geometry; if(!ge) return 0;
+  return Math.floor((ge.index?ge.index.count:(ge.attributes.position?ge.attributes.position.count:0))/3);
+}
+function meshMatNames(mesh){
+  const m=mesh.material; if(!m) return [];
+  return (Array.isArray(m)?m:[m]).map(x=>x&&x.name).filter(Boolean);
+}
 function setPickSel(mesh){
   clearPickSel(); if(!mesh) return;
   pickSel=mesh;
@@ -277,6 +339,12 @@ function setPickSel(mesh){
   mesh.add(pickHl);
   const info=pickMap.get(mesh);
   pickNameEl.textContent=(info&&info.name)||mesh.name||'mesh';
+  // tris + material tell the user WHAT they selected: one chair, or every steel beam merged into one unit.
+  pickTrisEl.textContent=meshTris(mesh).toLocaleString();
+  const mats=meshMatNames(mesh);
+  pickMatEl.textContent=mats.length?mats.join(', '):'';
+  pickMatEl.style.display=mats.length?'':'none';
+  pickColEl.value=(info&&colMap[info.key])||'';
   pickPanel.style.display='flex';
 }
 function deleteSel(){
@@ -289,6 +357,91 @@ function deleteSel(){
   applyParams(window.__opts);   // hides it, re-floors/centers from the remaining meshes
 }
 pickDelBtn.onclick=deleteSel;
+
+// ---- per-object collider ----
+// Same resolution rule as the engine: an explicit per-object entry wins, otherwise the global mode.
+function resolveCol(key){ return colMap[key] || colGlobal || 'none'; }
+const colMats={
+  mesh:  new THREE.MeshBasicMaterial({color:0x4ade80,transparent:true,opacity:0.32,side:THREE.DoubleSide,depthWrite:false}),
+  convex:new THREE.MeshBasicMaterial({color:0xfbbf24,transparent:true,opacity:0.32,side:THREE.DoubleSide,depthWrite:false})
+};
+const _colOverlays=[];
+function clearColliderView(){
+  while(_colOverlays.length){ const o=_colOverlays.pop(); if(o.parent) o.parent.remove(o); }
+}
+function refreshColliderView(){
+  clearColliderView();
+  if(!colView||!haveModel) return;
+  const anyMap=Object.keys(colMap).length>0;
+  // Global 'box' with NO per-object entries is ONE root AABB, not six — show exactly what gets baked.
+  if(colGlobal==='box'&&!anyMap){
+    const b=visBoxWorld(modelHolder); if(b.isEmpty()) return;
+    const h=new THREE.Box3Helper(b,0x60a5fa); h.raycast=function(){}; scene.add(h); _colOverlays.push(h); return;
+  }
+  keyToMesh.forEach((mesh,key)=>{
+    if(!mesh.visible) return;
+    const mode=resolveCol(key);
+    if(mode==='mesh'||mode==='convex'){
+      const ov=mesh.isSkinnedMesh?new THREE.SkinnedMesh(mesh.geometry,colMats[mode]):new THREE.Mesh(mesh.geometry,colMats[mode]);
+      if(mesh.isSkinnedMesh){ ov.bind(mesh.skeleton,mesh.bindMatrix); ov.frustumCulled=false; }
+      ov.raycast=function(){}; mesh.add(ov); _colOverlays.push(ov);
+    }else if(mode==='box'){
+      const ge=mesh.geometry; if(!ge) return;
+      if(!ge.boundingBox) ge.computeBoundingBox();
+      const h=new THREE.Box3Helper(ge.boundingBox.clone(),0x60a5fa);
+      h.raycast=function(){}; mesh.add(h); _colOverlays.push(h);
+    }
+  });
+}
+window.__colliderInfo=()=>{
+  const out={global:colGlobal,map:Object.assign({},colMap),overlays:_colOverlays.length,view:colView,per:{}};
+  keyToMesh.forEach((mesh,key)=>{ out.per[key]={mode:resolveCol(key),tris:meshTris(mesh),visible:mesh.visible}; });
+  return out;
+};
+pickColEl.onchange=()=>{
+  if(!pickSel) return;
+  const info=pickMap.get(pickSel); if(!info) return;
+  const v=pickColEl.value;
+  if(v) colMap[info.key]=v; else delete colMap[info.key];
+  if(window.__opts) window.__opts.colliderMap=colMap;
+  _colSig=JSON.stringify(colMap)+'|'+colGlobal;
+  refreshColliderView();
+  post({type:'meshCollider', key:info.key, name:info.name, mode:v, map:colMap});
+};
+// The material link is a NAVIGATOR, not a second editor: materials are shared objects, so editing "this
+// object's material" would silently repaint every other object using it. Clicking jumps the host to that
+// material in the one Advanced editor that actually owns the write path.
+const btnColView=document.getElementById('btnColView');
+// The canvas sits outside the XAML binding system, so every visible string is pushed over by the host and
+// applied here. Anything drawn in the preview that is NOT set from this object is untranslated by omission.
+let _uiApplied='';
+function applyUi(u){
+  const sig=JSON.stringify(u); if(sig===_uiApplied) return; _uiApplied=sig;
+  const T=(id,v)=>{ const e=document.getElementById(id); if(e&&v!=null) e.textContent=v; };
+  const A=(sel,attr,v)=>{ const e=document.querySelector(sel); if(e&&v!=null) e.setAttribute(attr,v); };
+  T('empty', u.empty);
+  T('pickDelBtn', u.del); T('pickTrisLbl', u.tris); T('pickColLbl', u.collider);
+  const bm=document.querySelector('#gizmobar button[data-m="translate"]'); if(bm&&u.move){ bm.textContent=u.move; bm.title=u.moveT||''; }
+  const br=document.querySelector('#gizmobar button[data-m="rotate"]');    if(br&&u.rotate){ br.textContent=u.rotate; br.title=u.rotateT||''; }
+  const bs=document.querySelector('#gizmobar button[data-m="scale"]');     if(bs&&u.scale){ bs.textContent=u.scale; bs.title=u.scaleT||''; }
+  if(u.collider){ btnColView.textContent=u.collider; btnColView.title=u.colliderT||''; }
+  A('#btnUndo','title',u.undoT); A('#btnRedo','title',u.redoT);
+  A('#btnPlay','title',u.playT); A('#btnReset','title',u.resetT);
+  A('#pickMat','title',u.matT);
+  const od=pickColEl.querySelector('option[value=""]');     if(od&&u.colDefault) od.textContent=u.colDefault;
+  const om=pickColEl.querySelector('option[value="mesh"]'); if(om&&u.colMesh)    om.textContent=u.colMesh;
+  uiLoading=u.loading||uiLoading;
+}
+function setColView(on){
+  colView=!!on; btnColView.classList.toggle('on',colView); refreshColliderView();
+}
+btnColView.onclick=()=>setColView(!colView);
+pickMatEl.onclick=()=>{
+  if(!pickSel) return;
+  const mats=meshMatNames(pickSel); if(!mats.length) return;
+  const users=[]; keyToMesh.forEach((mesh,key)=>{ if(meshMatNames(mesh).some(n=>mats.includes(n))) users.push(key); });
+  post({type:'matNavigate', name:mats[0], all:mats, users:users.length});
+};
 const _ray=new THREE.Raycaster(), _rpt=new THREE.Vector2();
 let _pickDown=null;
 renderer.domElement.addEventListener('pointerdown',e=>{ if(e.button===0) _pickDown=[e.clientX,e.clientY]; });
@@ -310,6 +463,7 @@ addEventListener('keydown',e=>{
   if(/^(input|textarea|select)$/i.test((e.target&&e.target.tagName)||'')) return;
   if(e.key==='Delete') deleteSel();
   else if(e.key==='Escape') clearPickSel();
+  else if(e.key==='c'||e.key==='C') setColView(!colView);
 });
 
 function loadPersonRef(url, cb){
@@ -332,8 +486,9 @@ function applyParams(p){
   const normalize=!!p.normalize, TH=parseFloat(p.height||0)||0, yaw=(parseFloat(p.yaw||0)||0)*Math.PI/180;
   const showRef=!!p.showRef;            // explicit toggle; p.refobj is just the URL to lazy-load when shown
   spin=!!p.spin;
-  if(p.uiDel) pickDelBtn.textContent=p.uiDel;   // localized "Delete" label from the host
+  if(p.ui) applyUi(p.ui);   // all canvas text comes from the host; nothing here is authored in English
   if(mixer && p.pingpong!=null){ animPing=!!p.pingpong; if(action) action.setLoop(animPing?THREE.LoopPingPong:THREE.LoopRepeat, Infinity); }
+  if(p.blendshape!=null && haveModel) rebuildClips(!!p.blendshape, parseInt(p.animIndex||0)||0);
   if(mixer && p.animIndex!=null) setClip(parseInt(p.animIndex)||0);   // clip selection (also drives the bake)
   // Force-opaque (Advanced "try auto-fix"): render all materials solid, matching the FORCE_OPAQUE bake
   const fo=!!p.forceOpaque;
@@ -359,11 +514,21 @@ function applyParams(p){
   const excl=new Set(p.excluded||[]);
   keyToMesh.forEach((mesh,key)=>{ mesh.visible=!excl.has(key); });
   const exSig=[...excl].sort().join(',');
+  let exChanged=false;
   if(exSig!==_exclApplied){
-    _exclApplied=exSig;
+    _exclApplied=exSig; exChanged=true;
     if(pickSel){ const pi=pickMap.get(pickSel); if(pi&&excl.has(pi.key)) clearPickSel(); }
     rebase();
   }
+
+  // per-object colliders (host is the source of truth; the panel writes back through it).
+  // The refresh itself runs at the END of this function: the whole-model box helper lives in world space,
+  // so it must be built AFTER modelHolder's transform below, or it lags one edit behind.
+  if(p.collider!=null) colGlobal=String(p.collider||'none');
+  if(p.colliderMap!=null) colMap=Object.assign({},p.colliderMap);
+  const colSig=JSON.stringify(colMap)+'|'+colGlobal;
+  const colDirty=(colSig!==_colSig)||exChanged; _colSig=colSig;
+  if(pickSel){ const pi=pickMap.get(pickSel); if(pi) pickColEl.value=colMap[pi.key]||''; }
 
   const px=parseFloat(p.posX||0)||0, py=parseFloat(p.posY||0)||0, pz=parseFloat(p.posZ||0)||0;
   modelHolder.scale.setScalar(1); modelHolder.rotation.set(0,0,0); modelHolder.position.set(0,0,0);
@@ -383,6 +548,7 @@ function applyParams(p){
   // remember the centering-only component (canonical placement before the user offset) so the gizmo can
   // invert a dragged world transform back into px/py/pz: position.x = -px - cx, .y = py - fy, .z = pz - cz
   _centerOff={cx:c.x, fy:box.min.y, cz:c.z, scl};
+  if(colDirty) refreshColliderView();   // after the transform above (world-space box helper must be current)
 
   // person reference anchored AT origin (0,0,0) so it OVERLAPS the model for direct height comparison
   personHolder.visible=showRef && personLoaded;
@@ -412,11 +578,12 @@ function applyParams(p){
 function loadModel(opts){
   if(!opts.url && !opts.b64) return;
   const myGen=++gen;
-  hud.textContent='loading…';
+  if(opts.ui) applyUi(opts.ui);   // must run BEFORE the hud text below: applyParams is too late for the
+  hud.textContent=uiLoading;      // first load, so the very first "loading…" would always be English
   const onGltf=(gltf)=>{
     if(myGen!==gen) return;                       // a newer load superseded this one
     // clear previous model + any pick selection on it
-    clearPickSel();
+    clearPickSel(); clearColliderView(); _colSig='';   // overlays hang off the old meshes / the scene
     for(let i=modelHolder.children.length-1;i>=0;i--){ const ch=modelHolder.children[i];
       modelHolder.remove(ch); ch.traverse(o=>{ if(o.geometry)o.geometry.dispose(); }); }
     const model=gltf.scene;
@@ -429,14 +596,12 @@ function loadModel(opts){
     _exclApplied=[...excl0].sort().join(',');
     rebase();
 
-    // animation: auto-play the first (or selected) clip, reveal the player bar
-    stopAnim();
-    if((gltf.animations||[]).length){
-      animClips=gltf.animations; mixer=new THREE.AnimationMixer(model);
-      animPlaying=true; animSel=-1; btnPlay.textContent='⏸'; playerEl.style.display='flex';
-      setClip(parseInt(opts.animIndex||0)||0);
-      clock.getDelta();   // swallow accumulated time so the first frame delta isn't huge
-    }
+    // animation: auto-play the first (or selected) clip, reveal the player bar.
+    // WYSIWYG: the engine bakes TRS channels always, and morph-weight tracks only when the blendshape
+    // option is on. The preview must animate exactly that set — three.js will happily play morphs the bake
+    // would drop, which is how a tree can sway here and ship frozen.
+    stopAnim(); srcClips=(gltf.animations||[]); _morphApplied=null;
+    rebuildClips(!!opts.blendshape, parseInt(opts.animIndex||0)||0);
 
     const mats=new Set(); let meshes=0, tris=0, hasVColor=false, textured=false; const warns=[]; modelMats=[]; matByName={}; const matData=[];
     model.traverse(o=>{ if(o.isMesh){ meshes++;
@@ -461,7 +626,13 @@ function loadModel(opts){
             mode:(x.transparent?'fade':(at>0?'cutout':'opaque')), cutoff:at||0.5,
             twoSided:false }); } }}); }});
     const anims=(gltf.animations||[]).map(a=>a.name||'(clip)'); if(anims.length>1)warns.push(anims.length+' anims');
-    lastMeta={type:'ready',model:(opts.name||'model'),aabb:[rawSize.x,rawSize.y,rawSize.z],meshes,tris:Math.round(tris),materials:[...mats],matData,anims,warns,hasVColor,textureless:!textured};
+    if(morphOnly) warns.push('morph-only animation (exports static)');
+    else if(morphDropped) warns.push(morphDropped+' morph track(s) not bakeable');
+    // per-object triangle counts + names, keyed the same as exclusions/colliders — lets the host price the
+    // ACTUAL collision budget instead of warning on the whole model's triangle count.
+    const objTris={}, objNames={};
+    keyToMesh.forEach((mesh,key)=>{ objTris[key]=meshTris(mesh); objNames[key]=(pickMap.get(mesh)||{}).name||key; });
+    lastMeta={type:'ready',model:(opts.name||'model'),aabb:[rawSize.x,rawSize.y,rawSize.z],meshes,tris:Math.round(tris),materials:[...mats],matData,anims,warns,hasVColor,textureless:!textured,objTris,objNames,morphOnly,morphDropped};
 
     const done=()=>{ applyParams(opts); frameModel(); refreshGizmo(); window.__ready=lastMeta; post(lastMeta); };
     if(opts.refobj && !personLoaded) loadPersonRef(opts.refobj, done); else done();
@@ -494,10 +665,10 @@ if(host){
     else if(d.cmd==='undoState'){ btnUndo.disabled=!d.canUndo; btnRedo.disabled=!d.canRedo; }
     else if(d.cmd==='nav'){ /* mapping already applied above; nothing else to do */ }
     else if(d.cmd==='params'){ if(window.__opts){ Object.assign(window.__opts,d); applyParams(window.__opts); } }
-    else if(d.cmd==='clear'){ stopAnim(); clearPickSel(); pickMap.clear(); keyToMesh.clear();
+    else if(d.cmd==='clear'){ stopAnim(); clearPickSel(); clearColliderView(); _colSig=''; pickMap.clear(); keyToMesh.clear();
       for(let i=modelHolder.children.length-1;i>=0;i--)modelHolder.remove(modelHolder.children[i]);
       haveModel=false; personHolder.visible=false; empty.style.display='flex'; hud.textContent=''; refreshGizmo(); }
-    else if(d.cmd==='toobig'){ stopAnim(); clearPickSel(); pickMap.clear(); keyToMesh.clear();
+    else if(d.cmd==='toobig'){ stopAnim(); clearPickSel(); clearColliderView(); _colSig=''; pickMap.clear(); keyToMesh.clear();
       for(let i=modelHolder.children.length-1;i>=0;i--)modelHolder.remove(modelHolder.children[i]);
       haveModel=false; personHolder.visible=false; empty.style.display='flex'; hud.innerHTML='<span class="warn">'+(d.msg||'too large for live preview')+'</span>'; refreshGizmo(); }
   });

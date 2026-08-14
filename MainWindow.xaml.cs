@@ -24,6 +24,7 @@ public partial class MainWindow : FluentWindow
         public bool Normalize;
         public double Height, Yaw, PosX, PosY, PosZ;
         public Dictionary<string, string> Excluded = new();
+        public Dictionary<string, string> ColliderMap = new();   // per-object collider is a 3D-view edit too
     }
 
     public class GlbEntry : INotifyPropertyChanged
@@ -56,6 +57,11 @@ public partial class MainWindow : FluentWindow
         public bool VertexColor { get; set; }   // use the unlit vertex-colour shader (bake param)
         public bool HasVColor { get; set; }      // model has COLOR_0 (drives toggle visibility); not a bake param
         public bool Textureless { get; set; }    // model has no texture maps; not a bake param
+        public bool Blendshape { get; set; }     // carry morph-target animation across as Unity blendshapes (bake param)
+        public bool BsResolved { get; set; }     // auto-enable decision already made once for this model
+        public double[] Aabb { get; set; }       // model's own size; at Normalize=off these ARE metres in VAM
+        public bool MorphOnly { get; set; }      // the clip is ALL morph-weight tracks: nothing the engine can bake
+        public int MorphDropped { get; set; }    // morph tracks stripped so the preview matches the bake
         public bool VColorResolved { get; set; } // auto-enable decision already made once (don't re-toggle on re-select)
         public bool VColorLikely => HasVColor && Textureless;   // reliable "colour lives in vertex colours" signal
         private int _animCount;
@@ -69,15 +75,15 @@ public partial class MainWindow : FluentWindow
         private bool _sNorm; private double _sHeight = 1.8; private double _sYaw;
         private double _sPX, _sPY, _sPZ; private bool _sFO; private string _sCol = "none";
         private string _sTexT = "full"; private bool _sTexN = true, _sTexS = true, _sTexA, _sPP, _sVC;
-        private string _sExcl = "";
+        private string _sExcl = ""; private string _sColMap = ""; private bool _sBS;
         public bool Dirty => Normalize != _sNorm || Math.Abs(Height - _sHeight) > 1e-9 || Math.Abs(Yaw - _sYaw) > 1e-6
             || Math.Abs(PosX - _sPX) > 1e-9 || Math.Abs(PosY - _sPY) > 1e-9 || Math.Abs(PosZ - _sPZ) > 1e-9 || ForceOpaque != _sFO || MatEdited || Collider != _sCol
             || TexTarget != _sTexT || TexSlimNormal != _sTexN || TexSlimSpec != _sTexS || TexSlimAlbedo != _sTexA || PingPong != _sPP || VertexColor != _sVC
-            || ExclKey != _sExcl;
+            || ExclKey != _sExcl || ColMapKey != _sColMap || Blendshape != _sBS;
         public string DirtyMark => Dirty ? "●" : "";
         public void Touch() => Raise(nameof(DirtyMark));
         public void MarkSaved() { _sNorm = Normalize; _sHeight = Height; _sYaw = Yaw; _sPX = PosX; _sPY = PosY; _sPZ = PosZ; _sFO = ForceOpaque; _sCol = Collider;
-            _sTexT = TexTarget; _sTexN = TexSlimNormal; _sTexS = TexSlimSpec; _sTexA = TexSlimAlbedo; _sPP = PingPong; _sVC = VertexColor; _sExcl = ExclKey; MatEdited = false; Raise(nameof(DirtyMark)); }
+            _sTexT = TexTarget; _sTexN = TexSlimNormal; _sTexS = TexSlimSpec; _sTexA = TexSlimAlbedo; _sPP = PingPong; _sVC = VertexColor; _sExcl = ExclKey; _sColMap = ColMapKey; _sBS = Blendshape; MatEdited = false; Raise(nameof(DirtyMark)); }
 
         // per-material edits from the Advanced editor (material name -> {prop: value}); only edited materials present
         public Dictionary<string, Dictionary<string, object>> MatOverrides { get; } = new();
@@ -86,6 +92,13 @@ public partial class MainWindow : FluentWindow
         // meshes deleted in the 3D view ("nodeIdx:primIdx" -> display name); excluded from preview + bake
         public Dictionary<string, string> ExcludedMeshes { get; } = new();
         public string ExclKey => string.Join(",", ExcludedMeshes.Keys.OrderBy(x => x, StringComparer.Ordinal));
+
+        // per-object collider picked in the 3D view ("nodeIdx:primIdx" -> none|box|convex|mesh). Absent = the
+        // global Collider mode applies, the same fallback the engine uses — one rule, not two.
+        public Dictionary<string, string> ColliderMap { get; } = new();
+        public Dictionary<string, string> ColliderNames { get; } = new();   // key -> display name, for the Advanced list
+        public Dictionary<string, int> ObjTris { get; } = new();            // key -> triangles (from preview 'ready')
+        public string ColMapKey => string.Join(",", ColliderMap.OrderBy(kv => kv.Key, StringComparer.Ordinal).Select(kv => kv.Key + "=" + kv.Value));
 
         // per-model undo/redo of 3D-view edits (transform + mesh deletes); in-memory only, not saved
         public List<EditState> UndoStack { get; } = new();
@@ -288,7 +301,7 @@ public partial class MainWindow : FluentWindow
             if (!string.IsNullOrEmpty(_currentModelPath)) _previewFailed.Add(_currentModelPath);   // remember the culprit; don't preview it again
             _webReady = false;
             try { Web.CoreWebView2?.Reload(); } catch { }   // respawn the renderer so one bad model can't brick the app
-            SetStatus("Preview engine recovered. Please reselect a model.");
+            SetStatus(L.I.T("err_preview_recovered"));
         });
         core.WebMessageReceived += OnWebMessage;
         core.Settings.AreDevToolsEnabled = true;
@@ -346,11 +359,28 @@ public partial class MainWindow : FluentWindow
                 if (root.TryGetProperty("tris", out var tv) && tv.ValueKind == JsonValueKind.Number) _current.Tris = tv.GetInt32();
                 _current.HasVColor = root.TryGetProperty("hasVColor", out var hv) && hv.ValueKind == JsonValueKind.True;
                 _current.Textureless = root.TryGetProperty("textureless", out var tl) && tl.ValueKind == JsonValueKind.True;
+                if (root.TryGetProperty("aabb", out var ab) && ab.ValueKind == JsonValueKind.Array)
+                    _current.Aabb = ab.EnumerateArray().Select(x => x.GetDouble()).ToArray();
+                _current.MorphOnly = root.TryGetProperty("morphOnly", out var mo) && mo.ValueKind == JsonValueKind.True;
+                _current.MorphDropped = root.TryGetProperty("morphDropped", out var mdp) && mdp.ValueKind == JsonValueKind.Number ? mdp.GetInt32() : 0;
+                // Auto-enable only for morph-ONLY clips: without it the model exports frozen, so the default
+                // that produces a working asset is "on". Models that also have bone/transform animation
+                // already move, and blendshape data is not free, so those stay opt-in.
+                if (!_current.BsResolved && _current.MorphOnly) { _current.Blendshape = true; _current.BsResolved = true; }
                 if (!_current.VColorResolved)   // auto-enable vertex-colour mode once for texture-less + vertex-coloured models
                 {
                     _current.VertexColor = _current.VColorLikely; _current.VColorResolved = true;
                 }
-                UpdateRiskHint(); UpdateColliderWarn(); UpdateVColorHint();
+                // per-object triangle counts / names: the basis for the real collision budget and the list labels
+                _current.ObjTris.Clear();
+                if (root.TryGetProperty("objTris", out var ot) && ot.ValueKind == JsonValueKind.Object)
+                    foreach (var p in ot.EnumerateObject())
+                        if (p.Value.ValueKind == JsonValueKind.Number) _current.ObjTris[p.Name] = p.Value.GetInt32();
+                if (root.TryGetProperty("objNames", out var on) && on.ValueKind == JsonValueKind.Object)
+                    foreach (var p in on.EnumerateObject())
+                        if (!_current.ColliderNames.ContainsKey(p.Name) && p.Value.GetString() is string dn)
+                            _current.ColliderNames[p.Name] = dn;
+                UpdateRiskHint(); UpdateVColorHint(); UpdateMorphHint(); UpdateSizeHint(); RefreshColliderUI();
             }
             BuildMaterialEditor(root);   // Advanced per-material editor (live preview + bake override)
             var animNames = root.TryGetProperty("anims", out var aa) && aa.ValueKind == JsonValueKind.Array
@@ -387,6 +417,30 @@ public partial class MainWindow : FluentWindow
                 RefreshExcludedUI();
             }
         }
+        else if (type == "meshCollider")
+        {
+            // per-object collider picked in the 3D view; empty mode = "(default)" = fall back to the global mode
+            if (_current != null && root.TryGetProperty("key", out var ck) && ck.GetString() is string ckey)
+            {
+                PushUndo(_current);
+                var mode = root.TryGetProperty("mode", out var md) ? md.GetString() ?? "" : "";
+                if (string.IsNullOrEmpty(mode)) { _current.ColliderMap.Remove(ckey); _current.ColliderNames.Remove(ckey); }
+                else
+                {
+                    _current.ColliderMap[ckey] = mode;
+                    _current.ColliderNames[ckey] = root.TryGetProperty("name", out var cnm) ? cnm.GetString() ?? ckey : ckey;
+                }
+                _current.Touch();
+                RefreshColliderUI();
+            }
+        }
+        else if (type == "matNavigate")
+        {
+            // clicking the material chip in the 3D view is NAVIGATION only — it opens the one material editor
+            // that owns the write path, instead of pretending the object has a material of its own.
+            if (root.TryGetProperty("name", out var mn) && mn.GetString() is string matName)
+                FocusMaterial(matName, root.TryGetProperty("users", out var us) ? us.GetInt32() : 1);
+        }
         else if (type == "editBegin")
         {
             // a gizmo drag gesture starts: snapshot once (one undo step per gesture, not per frame)
@@ -407,6 +461,7 @@ public partial class MainWindow : FluentWindow
         Normalize = g.Normalize, Height = g.Height, Yaw = g.Yaw,
         PosX = g.PosX, PosY = g.PosY, PosZ = g.PosZ,
         Excluded = new Dictionary<string, string>(g.ExcludedMeshes),
+        ColliderMap = new Dictionary<string, string>(g.ColliderMap),
     };
 
     private void PushUndo(GlbEntry g)
@@ -439,6 +494,8 @@ public partial class MainWindow : FluentWindow
         g.PosX = s.PosX; g.PosY = s.PosY; g.PosZ = s.PosZ;
         g.ExcludedMeshes.Clear();
         foreach (var kv in s.Excluded) g.ExcludedMeshes[kv.Key] = kv.Value;
+        g.ColliderMap.Clear();
+        foreach (var kv in s.ColliderMap) g.ColliderMap[kv.Key] = kv.Value;
         _loadingEntry = true;   // mirror into the panel without re-triggering write-backs
         try
         {
@@ -447,7 +504,7 @@ public partial class MainWindow : FluentWindow
             PosXBox.Value = g.PosX; PosYBox.Value = g.PosY; PosZBox.Value = g.PosZ;
         }
         finally { _loadingEntry = false; }
-        g.Touch(); RefreshExcludedUI(); SendParams(); UpdateUndoUI();
+        g.Touch(); RefreshExcludedUI(); RefreshColliderUI(); SendParams(); UpdateUndoUI();
         _lastParamPush = DateTime.MinValue;   // the next panel edit starts a fresh undo step
     }
 
@@ -487,6 +544,70 @@ public partial class MainWindow : FluentWindow
         PushUndo(_current);
         _current.ExcludedMeshes.Clear();
         _current.Touch(); RefreshExcludedUI(); SendParams();
+    }
+
+    // ---- per-object colliders (set in the 3D view; Advanced lists the exceptions, ✕ reverts one to the default) ----
+    private class ColVM { public string Key { get; set; } public string Name { get; set; } public string Mode { get; set; } }
+
+    private void RefreshColliderUI()
+    {
+        var g = _current;
+        var items = g?.ColliderMap.OrderBy(kv => kv.Key, StringComparer.Ordinal)
+            .Select(kv => new ColVM { Key = kv.Key, Name = g.ColliderNames.TryGetValue(kv.Key, out var n) ? n : kv.Key, Mode = "· " + kv.Value })
+            .ToList() ?? new List<ColVM>();
+        ColMapList.ItemsSource = items;
+        ColMapSection.Visibility = items.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        UpdateColliderWarn();
+    }
+
+    private void OnClearColliderOne(object sender, RoutedEventArgs e)
+    {
+        if (_current == null || sender is not FrameworkElement fe || fe.Tag is not string key) return;
+        PushUndo(_current);
+        _current.ColliderMap.Remove(key); _current.ColliderNames.Remove(key);
+        _current.Touch(); RefreshColliderUI(); SendParams();
+    }
+
+    private void OnClearColliderMap(object sender, RoutedEventArgs e)
+    {
+        if (_current == null || _current.ColliderMap.Count == 0) return;
+        PushUndo(_current);
+        _current.ColliderMap.Clear(); _current.ColliderNames.Clear();
+        _current.Touch(); RefreshColliderUI(); SendParams();
+    }
+
+    // "COLLIDER_MAP" env token: "n:p=mode,..." — same key space the 3D view and the engine already share.
+    private static string ColliderMapArg(GlbEntry g) =>
+        g == null || g.ColliderMap.Count == 0 ? null
+        : string.Join(",", g.ColliderMap.OrderBy(kv => kv.Key, StringComparer.Ordinal).Select(kv => kv.Key + "=" + kv.Value));
+
+    // Clicking the material chip in the 3D view opens THAT material in the one editor that owns the write path.
+    private void FocusMaterial(string name, int users)
+    {
+        if (MatList.ItemsSource is not IEnumerable<MaterialVM> vms) return;
+        var vm = vms.FirstOrDefault(v => v.Name == name);
+        if (vm == null) return;
+        if (AdvancedCard.Visibility != Visibility.Visible) SetMode(advanced: true);   // Advanced holds the editor
+        Dispatcher.BeginInvoke(new Action(() =>
+        {
+            if (MatList.ItemContainerGenerator.ContainerFromItem(vm) is not DependencyObject c) return;
+            var exp = FindChild<Expander>(c);
+            if (exp != null) { exp.IsExpanded = true; exp.BringIntoView(); }
+        }), System.Windows.Threading.DispatcherPriority.Loaded);
+        // A material is shared: say so, so nobody edits "the chair" and repaints the table.
+        SetStatus(users > 1 ? string.Format(L.I.T("mat_shared_by"), name, users) : name);
+    }
+
+    private static T FindChild<T>(DependencyObject o) where T : DependencyObject
+    {
+        if (o is T hit) return hit;
+        int n = System.Windows.Media.VisualTreeHelper.GetChildrenCount(o);
+        for (int i = 0; i < n; i++)
+        {
+            var r = FindChild<T>(System.Windows.Media.VisualTreeHelper.GetChild(o, i));
+            if (r != null) return r;
+        }
+        return null;
     }
 
     // Transform-gizmo edits from the preview (translate · rotate-yaw · uniform-scale→Height). Mirror the values into the
@@ -553,11 +674,12 @@ public partial class MainWindow : FluentWindow
             posX = PosXBox.Value ?? 0, posY = PosYBox.Value ?? 0, posZ = PosZBox.Value ?? 0,
             animIndex = g.AnimIndex,
             pingpong = g.PingPong,
-            vertexColor = g.VertexColor,
+            vertexColor = g.VertexColor, blendshape = g.Blendshape,
             forceOpaque = ForceOpaqueSwitch.IsChecked == true,
             matOverrides = g.MatOverrides,
             excluded = g.ExcludedMeshes.Keys.ToArray(),
-            uiDel = L.I.T("pick_delete"),
+            collider = g.Collider, colliderMap = g.ColliderMap,
+            ui = PreviewUi(),
             refobj = RefObjUrl(),
             showRef = RefSwitch.IsChecked == true,
             spin = false,
@@ -579,11 +701,12 @@ public partial class MainWindow : FluentWindow
             posX = PosXBox.Value ?? 0, posY = PosYBox.Value ?? 0, posZ = PosZBox.Value ?? 0,
             animIndex = _current?.AnimIndex ?? 0,
             pingpong = _current?.PingPong == true,
-            vertexColor = _current?.VertexColor == true,
+            vertexColor = _current?.VertexColor == true, blendshape = _current?.Blendshape == true,
             forceOpaque = ForceOpaqueSwitch.IsChecked == true,
             matOverrides = _current?.MatOverrides,
             excluded = _current?.ExcludedMeshes.Keys.ToArray() ?? Array.Empty<string>(),
-            uiDel = L.I.T("pick_delete"),
+            collider = _current?.Collider ?? "none", colliderMap = _current?.ColliderMap,
+            ui = PreviewUi(),
             refobj = RefObjUrl(),
             showRef = RefSwitch.IsChecked == true,
             spin = false,
@@ -597,9 +720,7 @@ public partial class MainWindow : FluentWindow
     {
         int i = LangBox.SelectedIndex;
         if (i >= 0 && i < L.Languages.Length) L.I.SetLang(L.Languages[i].code);
-        RefreshQueueCount();
-        UpdatePackInfo();
-        if (NavLeftBox != null) PopulateNavBoxes();   // relabel Orbit/Pan/Zoom items in the new language
+        RefreshLocalizedText();
         SetStatus(L.I.T("ready"));
     }
 
@@ -677,6 +798,20 @@ public partial class MainWindow : FluentWindow
     private void OnQuick(object sender, RoutedEventArgs e) => SetMode(advanced: false);
     private void OnAdvanced(object sender, RoutedEventArgs e) => SetMode(advanced: true);
 
+    // Text set from code (anything needing string.Format or a condition) does NOT follow a language switch
+    // the way a XAML binding does — it is frozen at whatever language was active when it was assigned.
+    // Every such refresher belongs here; adding one anywhere else means it silently stays in the old language.
+    private void RefreshLocalizedText()
+    {
+        SendParams();                                 // the WebView2 canvas has no bindings at all
+        RefreshQueueCount();
+        UpdatePackInfo();
+        UpdateRiskHint(); UpdateVColorHint();         // bound text, but visibility logic lives here too
+        UpdateMorphHint(); UpdateSizeHint();
+        RefreshColliderUI();                          // collider warning + collision-budget line
+        if (NavLeftBox != null) PopulateNavBoxes();   // relabel Orbit/Pan/Zoom items
+    }
+
     private void SetMode(bool advanced)
     {
         AdvancedCard.Visibility = advanced ? Visibility.Visible : Visibility.Collapsed;
@@ -730,6 +865,9 @@ public partial class MainWindow : FluentWindow
         public int animIndex { get; set; }
         public Dictionary<string, Dictionary<string, object>> matOverrides { get; set; }
         public Dictionary<string, string> excludedMeshes { get; set; }   // "n:p" -> display name (3D-view deletes)
+        public bool blendshape { get; set; }
+        public Dictionary<string, string> colliderMap { get; set; }      // "n:p" -> none|box|convex|mesh (per-object)
+        public Dictionary<string, string> colliderNames { get; set; }    // "n:p" -> display name for the list
     }
     private class ProjFile
     {
@@ -783,6 +921,9 @@ public partial class MainWindow : FluentWindow
                     pingPong = g.PingPong, vertexColor = g.VertexColor, vColorResolved = g.VColorResolved, animIndex = g.AnimIndex,
                     matOverrides = g.MatOverrides.Count > 0 ? g.MatOverrides : null,
                     excludedMeshes = g.ExcludedMeshes.Count > 0 ? g.ExcludedMeshes : null,
+                    blendshape = g.Blendshape,
+                    colliderMap = g.ColliderMap.Count > 0 ? g.ColliderMap : null,
+                    colliderNames = g.ColliderMap.Count > 0 ? g.ColliderNames : null,
                 }).ToList(),
             };
             Directory.CreateDirectory(Path.GetDirectoryName(path));
@@ -791,7 +932,7 @@ public partial class MainWindow : FluentWindow
             foreach (var g in _glbs) g.MarkSaved();
             SetStatus(L.I.T("proj_saved") + " — " + Path.GetFileName(path));
         }
-        catch (Exception ex) { SetStatus("Save failed: " + ex.Message); }
+        catch (Exception ex) { SetStatus(L.I.T("err_save_failed") + ex.Message); }
     }
 
     private void OnOpenProject(object sender, RoutedEventArgs e)
@@ -825,7 +966,7 @@ public partial class MainWindow : FluentWindow
     {
         ProjFile pf;
         try { pf = JsonSerializer.Deserialize<ProjFile>(File.ReadAllText(path)); }
-        catch (Exception ex) { SetStatus("Open failed: " + ex.Message); return; }
+        catch (Exception ex) { SetStatus(L.I.T("err_open_failed") + ex.Message); return; }
         if (pf?.models == null) return;
         _glbs.Clear(); _current = null; ClearPreview();
         int missing = 0;
@@ -838,13 +979,17 @@ public partial class MainWindow : FluentWindow
                 PackageName = pm.packageName, Normalize = pm.normalize, Height = pm.height, Yaw = pm.yaw,
                 PosX = pm.posX, PosY = pm.posY, PosZ = pm.posZ, ForceOpaque = pm.forceOpaque, Collider = pm.collider ?? "none",
                 TexTarget = pm.texTarget ?? "full", TexSlimNormal = pm.texSlimNormal, TexSlimSpec = pm.texSlimSpec, TexSlimAlbedo = pm.texSlimAlbedo,
-                PingPong = pm.pingPong, VertexColor = pm.vertexColor, VColorResolved = pm.vColorResolved, AnimIndex = pm.animIndex,
+                PingPong = pm.pingPong, VertexColor = pm.vertexColor, Blendshape = pm.blendshape, BsResolved = pm.blendshape, VColorResolved = pm.vColorResolved, AnimIndex = pm.animIndex,
             };
             if (pm.matOverrides != null)
                 foreach (var kv in pm.matOverrides)
                     g.MatOverrides[kv.Key] = kv.Value.ToDictionary(x => x.Key, x => NormJson(x.Value));
             if (pm.excludedMeshes != null)
                 foreach (var kv in pm.excludedMeshes) g.ExcludedMeshes[kv.Key] = kv.Value;
+            if (pm.colliderMap != null)
+                foreach (var kv in pm.colliderMap) g.ColliderMap[kv.Key] = kv.Value;
+            if (pm.colliderNames != null)
+                foreach (var kv in pm.colliderNames) g.ColliderNames[kv.Key] = kv.Value;
             g.MarkSaved();
             _glbs.Add(g);
         }
@@ -919,12 +1064,13 @@ public partial class MainWindow : FluentWindow
             ColliderCombo.SelectedValue = g.Collider;
             TexTargetCombo.SelectedValue = g.TexTarget;
             TexNormalCheck.IsChecked = g.TexSlimNormal; TexSpecCheck.IsChecked = g.TexSlimSpec; TexAlbedoCheck.IsChecked = g.TexSlimAlbedo;
-            PingPongSwitch.IsChecked = g.PingPong; VColorSwitch.IsChecked = g.VertexColor;
-            AnimCombo.ItemsSource = null; AnimRow.Visibility = Visibility.Collapsed; PingPongRow.Visibility = Visibility.Collapsed; VColorRow.Visibility = Visibility.Collapsed; VColorHint.Visibility = Visibility.Collapsed;   // repopulated on the model's 'ready'
+            PingPongSwitch.IsChecked = g.PingPong; VColorSwitch.IsChecked = g.VertexColor; BsSwitch.IsChecked = g.Blendshape;
+            AnimCombo.ItemsSource = null; AnimRow.Visibility = Visibility.Collapsed; PingPongRow.Visibility = Visibility.Collapsed; VColorRow.Visibility = Visibility.Collapsed; VColorHint.Visibility = Visibility.Collapsed; MorphHint.Visibility = Visibility.Collapsed; BsRow.Visibility = Visibility.Collapsed;   // repopulated on the model's 'ready'
             MatList.ItemsSource = null;   // material editor rebuilt on the model's 'ready'
             _loadingEntry = false;
             UpdateRiskHint();
             RefreshExcludedUI();
+            RefreshColliderUI();   // per-object collider list belongs to THIS model too
             _lastParamPush = DateTime.MinValue;   // don't coalesce edits across model switches
             UpdateUndoUI();                       // reflect this model's own undo/redo stacks
             LoadPreview(g);
@@ -999,13 +1145,35 @@ public partial class MainWindow : FluentWindow
         return string.Join(",", s);
     }
 
-    // warn when a mesh collider would be physics-heavy in VAM (exact mesh is the real killer; convex is bounded)
+    // Warn on the triangles that ACTUALLY become collision faces, not on the model's total. With per-object
+    // colliders the two diverge hard: a 22k-tri warehouse whose walls/floor/ceiling are the only exact meshes
+    // spends 468 collision triangles, and warning on 22k there would be crying wolf at the correct setting.
     private void UpdateColliderWarn()
     {
-        var col = _current?.Collider ?? "none"; int tris = _current?.Tris ?? 0;
-        bool warn = (col == "mesh" && tris > 15000) || (col == "convex" && tris > 200000);
+        var g = _current;
+        int exact = 0, convex = 0, total = g?.Tris ?? 0;
+        if (g != null && g.ObjTris.Count > 0)
+        {
+            foreach (var kv in g.ObjTris)
+            {
+                if (g.ExcludedMeshes.ContainsKey(kv.Key)) continue;
+                var mode = g.ColliderMap.TryGetValue(kv.Key, out var m) ? m : g.Collider;
+                if (mode == "mesh") exact += kv.Value; else if (mode == "convex") convex += kv.Value;
+            }
+        }
+        else   // no per-object data yet (preview hasn't reported): fall back to the whole-model estimate
+        {
+            var col = g?.Collider ?? "none";
+            if (col == "mesh") exact = total; else if (col == "convex") convex = total;
+        }
+        bool warn = exact > 15000 || convex > 200000;
         ColliderWarn.Visibility = warn ? Visibility.Visible : Visibility.Collapsed;
-        if (warn) ColliderWarnText.Text = string.Format(L.I.T("collider_warn"), tris);
+        if (warn) ColliderWarnText.Text = string.Format(L.I.T("collider_warn"), Math.Max(exact, convex));
+        // budget line under the per-object list: makes the trade visible while you are making it
+        if (ColMapBudget != null)
+            ColMapBudget.Text = total > 0
+                ? string.Format(L.I.T("colmap_budget"), exact, total, exact * 100.0 / total)
+                : "";
     }
 
     private void OnResetMaterials(object sender, RoutedEventArgs e)
@@ -1031,10 +1199,65 @@ public partial class MainWindow : FluentWindow
         VColorHint.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
     }
 
+    // Morph-target (blendshape) animation — e.g. Sketchfab's "MorphBake" wind on tree assets. three.js plays it,
+    // the engine bakes TRS channels only. Surfacing it at LOAD is the whole point: the alternative is a user
+    // watching a tree sway in the preview, exporting, and finding out in VAM.
+    private void UpdateMorphHint()
+    {
+        var g = _current;
+        bool show = g != null && (g.MorphOnly || g.MorphDropped > 0);
+        MorphHint.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+        if (show)
+            MorphHintText.Text = g.Blendshape ? L.I.T("morph_on")
+                               : g.MorphOnly ? L.I.T("morph_only")
+                               : string.Format(L.I.T("morph_partial"), g.MorphDropped);
+        if (BsRow != null) BsRow.Visibility = (g != null && (g.MorphOnly || g.MorphDropped > 0))
+            ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void OnBlendshapeChanged(object sender, RoutedEventArgs e)
+    {
+        if (_loadingEntry || _current == null) return;
+        _current.Blendshape = BsSwitch.IsChecked == true;
+        _current.BsResolved = true;      // an explicit choice sticks; don't re-auto-enable on reselect
+        _current.Touch(); UpdateMorphHint(); SendParams();   // preview plays morphs iff the bake will carry them
+    }
+
+    // Every string that lives inside the WebView2 canvas. The preview is not covered by the XAML bindings,
+    // so anything drawn there has to be pushed across explicitly — which is exactly why the gizmo bar and
+    // the pick panel accumulated hardcoded English: a missing key is visible in L.cs, a string that was
+    // never a key at all is not.
+    private static object PreviewUi() => new
+    {
+        empty = L.I.T("pv_empty"),
+        loading = L.I.T("pv_loading"),
+        move = L.I.T("pv_move"), rotate = L.I.T("pv_rotate"), scale = L.I.T("pv_scale"),
+        moveT = L.I.T("pv_move_t"), rotateT = L.I.T("pv_rotate_t"), scaleT = L.I.T("pv_scale_t"),
+        undoT = L.I.T("pv_undo_t"), redoT = L.I.T("pv_redo_t"),
+        collider = L.I.T("pv_collider"), colliderT = L.I.T("pv_collider_t"),
+        tris = L.I.T("pv_tris"), colDefault = L.I.T("pv_col_default"), colMesh = L.I.T("pv_col_mesh"),
+        matT = L.I.T("pv_mat_t"), playT = L.I.T("pv_play_t"), resetT = L.I.T("pv_reset_t"),
+        del = L.I.T("pick_delete"),
+    };
+
+    // A glb authored in centimetres loads as a 215 m tree, and a 215 m tree centred on the atom reads as
+    // "the CUA is empty" — you are standing inside the trunk. The size is known at load; not saying so just
+    // moves the discovery into VAM. Only fires with Normalize OFF, i.e. when the real size is what ships.
+    private void UpdateSizeHint()
+    {
+        var g = _current;
+        double m = (g?.Aabb != null && g.Aabb.Length == 3) ? g.Aabb.Max() : 0;
+        bool odd = g != null && !g.Normalize && m > 0 && (m > 50 || m < 0.02);
+        SizeHint.Visibility = odd ? Visibility.Visible : Visibility.Collapsed;
+        if (odd)
+            SizeHintText.Text = string.Format(L.I.T("size_odd"), g.Aabb[0], g.Aabb[1], g.Aabb[2], m / 100.0);
+    }
+
     private void OnParamChanged(object sender, RoutedEventArgs e) => SendParams();   // RefSwitch = global preview toggle
 
     private void OnNormalizeChanged(object sender, RoutedEventArgs e)
     {
+        if (!_loadingEntry) Dispatcher.BeginInvoke(new Action(UpdateSizeHint), System.Windows.Threading.DispatcherPriority.Background);
         HeightBox.IsEnabled = NormalizeCheck.IsChecked == true;
         if (!_loadingEntry) { WriteCurrentParams(); SendParams(); }
     }
@@ -1193,7 +1416,7 @@ public partial class MainWindow : FluentWindow
 
         ConvertBtn.IsEnabled = false;
         Progress.Visibility = Visibility.Visible; Progress.Value = 0;
-        int ok = 0; var errors = new List<string>();
+        int ok = 0; var errors = new List<string>(); var caveatLines = new List<string>();
 
         if (pack)
         {
@@ -1204,8 +1427,10 @@ public partial class MainWindow : FluentWindow
             SetStatus(L.I.T("converting") + "  " + baseName);
             // mesh exclusions are per-model; --pack shares one env for all members, so they don't apply here
             if (targets.Any(t => t.ExcludedMeshes.Count > 0)) errors.Add(L.I.T("excl_pack_note"));
-            var (code, tail) = await Task.Run(() => RunEnginePack(targets.Select(t => t.Full).ToList(), outPath, p.Height, p.Normalize, p.Yaw, p.PosX, p.PosY, p.PosZ, p.AnimIndex, p.ForceOpaque, ovr, p.Collider, TexAuxMax(p.TexTarget), TexSlimSet(p), p.PingPong, p.VertexColor));
-            if (code == 0 && File.Exists(outPath)) { ok = targets.Count; foreach (var t in targets) { t.Verdict = "✓"; t.MarkSaved(); } }
+            if (targets.Any(t => t.ColliderMap.Count > 0)) errors.Add(L.I.T("colmap_pack_note"));   // pack shares one env: per-object colliders can't vary per model
+            var (code, tail, caveats) = await Task.Run(() => RunEnginePack(targets.Select(t => t.Full).ToList(), outPath, p.Height, p.Normalize, p.Yaw, p.PosX, p.PosY, p.PosZ, p.AnimIndex, p.ForceOpaque, ovr, p.Collider, TexAuxMax(p.TexTarget), TexSlimSet(p), p.PingPong, p.VertexColor));
+            if (code == 0 && File.Exists(outPath)) { ok = targets.Count; foreach (var t in targets) { t.Verdict = "✓"; t.MarkSaved(); }
+                if (!string.IsNullOrEmpty(caveats)) foreach (var c in caveats.Split((char)10)) caveatLines.Add(c); }
             else { foreach (var t in targets) t.Verdict = "✗"; errors.Add(tail); }
             Progress.Value = 100;
         }
@@ -1220,10 +1445,19 @@ public partial class MainWindow : FluentWindow
                 var ovr = WriteOverrides(new[] { g });
                 var excl = g.ExcludedMeshes.Count > 0 ? string.Join(",", g.ExcludedMeshes.Keys) : null;
                 // multi-clip model -> --anims packs ALL clips as switchable prefabs; else normal single convert
-                var (code, tail) = g.AnimCount >= 2
-                    ? await Task.Run(() => RunEngineAnims(g.Full, outPath, g.Height, g.Normalize, g.Yaw, g.PosX, g.PosY, g.PosZ, g.ForceOpaque, ovr, g.Collider, TexAuxMax(g.TexTarget), TexSlimSet(g), g.PingPong, g.VertexColor, excl))
-                    : await Task.Run(() => RunEngine(g.Full, name, outPath, g.Height, g.Normalize, g.Yaw, g.PosX, g.PosY, g.PosZ, g.AnimIndex, g.ForceOpaque, ovr, g.Collider, TexAuxMax(g.TexTarget), TexSlimSet(g), g.PingPong, g.VertexColor, excl));
-                if (code == 0 && File.Exists(outPath)) { ok++; g.Verdict = "✓"; g.MarkSaved(); }
+                var (code, tail, caveats) = g.AnimCount >= 2
+                    ? await Task.Run(() => RunEngineAnims(g.Full, outPath, g.Height, g.Normalize, g.Yaw, g.PosX, g.PosY, g.PosZ, g.ForceOpaque, ovr, g.Collider, TexAuxMax(g.TexTarget), TexSlimSet(g), g.PingPong, g.VertexColor, excl, ColliderMapArg(g), g.Blendshape))
+                    : await Task.Run(() => RunEngine(g.Full, name, outPath, g.Height, g.Normalize, g.Yaw, g.PosX, g.PosY, g.PosZ, g.AnimIndex, g.ForceOpaque, ovr, g.Collider, TexAuxMax(g.TexTarget), TexSlimSet(g), g.PingPong, g.VertexColor, excl, ColliderMapArg(g), g.Blendshape));
+                if (code == 0 && File.Exists(outPath))
+                {
+                    ok++; g.Verdict = "✓"; g.MarkSaved();
+                    // converted, but the engine had to drop something the preview showed — say so, loudly
+                    if (!string.IsNullOrEmpty(caveats))
+                    {
+                        g.Verdict = "⚠";
+                        foreach (var c in caveats.Split((char)10)) caveatLines.Add($"{g.Display}: {c}");
+                    }
+                }
                 else { g.Verdict = "✗"; errors.Add($"{g.Display}: {tail}"); }
                 Progress.Value = (i + 1) * 100.0 / targets.Count;
             }
@@ -1231,8 +1465,12 @@ public partial class MainWindow : FluentWindow
 
         ConvertBtn.IsEnabled = true; Progress.Visibility = Visibility.Collapsed;
         SetStatus(L.I.T("ready"));
-        if (errors.Count == 0) Success(string.Format(L.I.T("done_n"), ok, targets.Count), outDir);
-        else Warn(string.Format(L.I.T("done_n"), ok, targets.Count) + "\n" + string.Join("\n", errors.Take(4)));
+        var head = string.Format(L.I.T("done_n"), ok, targets.Count);
+        if (errors.Count > 0) Warn(head + "\n" + string.Join("\n", errors.Take(4)));
+        // "converted" and "converted intact" are not the same claim — a green bar over a silently dropped
+        // feature is a lie, and it is the reason a user shipped a tree that only moves in the preview.
+        else if (caveatLines.Count > 0) Warn(head + "\n" + L.I.T("caveat_head") + "\n" + string.Join("\n", caveatLines.Take(4)));
+        else Success(head, outDir);
     }
 
     private bool EngineReady(out bool useExe)
@@ -1241,7 +1479,7 @@ public partial class MainWindow : FluentWindow
         return useExe || (!string.IsNullOrWhiteSpace(_cfg.glb2cuaScript) && File.Exists(_cfg.glb2cuaScript));
     }
 
-    private ProcessStartInfo NewEnginePsi(bool useExe, double height, bool normalize, double yaw, double px, double py, double pz, int animIndex, bool forceOpaque, string overridesPath, string collider, int texAuxMax, string texSlim, bool pingpong, bool vertexColor, string excludePrims = null)
+    private ProcessStartInfo NewEnginePsi(bool useExe, double height, bool normalize, double yaw, double px, double py, double pz, int animIndex, bool forceOpaque, string overridesPath, string collider, int texAuxMax, string texSlim, bool pingpong, bool vertexColor, string excludePrims = null, string colliderMap = null, bool blendshape = false)
     {
         var psi = new ProcessStartInfo
         {
@@ -1265,12 +1503,14 @@ public partial class MainWindow : FluentWindow
         if (texAuxMax > 0 && !string.IsNullOrEmpty(texSlim)) { psi.Environment["TEX_AUX_MAX"] = texAuxMax.ToString(); psi.Environment["TEX_SLIM"] = texSlim; }
         if (pingpong) psi.Environment["PINGPONG"] = "1";
         if (vertexColor) psi.Environment["VERTEX_COLOR"] = "1";
+        if (blendshape) psi.Environment["BLENDSHAPE"] = "1";   // morph-target animation -> Unity blendshapes
         if (!string.IsNullOrEmpty(excludePrims)) psi.Environment["EXCLUDE_PRIMS"] = excludePrims;   // "n:p,n:p" 3D-view deletes
+        if (!string.IsNullOrEmpty(colliderMap)) psi.Environment["COLLIDER_MAP"] = colliderMap; // "n:p=mode,..." per-object colliders
         psi.Environment["PYTHONIOENCODING"] = "utf-8";
         return psi;
     }
 
-    private (int, string) Run(ProcessStartInfo psi)
+    private (int, string, string) Run(ProcessStartInfo psi)
     {
         try
         {
@@ -1282,24 +1522,32 @@ public partial class MainWindow : FluentWindow
             string Pick(string s) => s.Trim().Split('\n').LastOrDefault(x => x.Trim().Length > 0)?.Trim() ?? "";
             // on failure surface the REAL engine error (stderr traceback), not a stdout NOTE
             var msg = proc.ExitCode != 0 && se.Trim().Length > 0 ? Pick(se) : Pick(so);
-            return (proc.ExitCode, msg);
+            // Exit code 0 does NOT mean "you got what you previewed": the engine reports things it had to drop
+            // (morph-target animation, transmission, vertex colours) and those lines used to die here, because
+            // only the last stdout line survived and on success that is always "WROTE ...".
+            // Only UNSUPPORTED/LOSSY are surfaced — plain NOTEs are commentary, and a bar nobody reads is worse
+            // than no bar. Anything dropped from the output must reach the user.
+            var caveats = string.Join("\n", so.Split('\n')
+                .Select(x => x.Trim().TrimStart('-', ' '))
+                .Where(x => x.StartsWith("UNSUPPORTED:") || x.StartsWith("LOSSY:")));
+            return (proc.ExitCode, msg, caveats);
         }
-        catch (Exception ex) { return (-1, ex.Message); }
+        catch (Exception ex) { return (-1, ex.Message, ""); }
     }
 
     // single: python glb2cua_mold.py <glb> <name> <out>   (or frozen exe <glb> <name> <out>)
-    private (int, string) RunEngine(string glb, string name, string outPath, double height, bool normalize, double yaw, double px, double py, double pz, int animIndex, bool forceOpaque, string ovr, string collider, int texAuxMax, string texSlim, bool pingpong, bool vertexColor, string excludePrims)
+    private (int, string, string) RunEngine(string glb, string name, string outPath, double height, bool normalize, double yaw, double px, double py, double pz, int animIndex, bool forceOpaque, string ovr, string collider, int texAuxMax, string texSlim, bool pingpong, bool vertexColor, string excludePrims, string colliderMap, bool blendshape)
     {
-        if (!EngineReady(out var useExe)) return (-1, L.I.T("err_engine"));
-        var psi = NewEnginePsi(useExe, height, normalize, yaw, px, py, pz, animIndex, forceOpaque, ovr, collider, texAuxMax, texSlim, pingpong, vertexColor, excludePrims);
+        if (!EngineReady(out var useExe)) return (-1, L.I.T("err_engine"), "");
+        var psi = NewEnginePsi(useExe, height, normalize, yaw, px, py, pz, animIndex, forceOpaque, ovr, collider, texAuxMax, texSlim, pingpong, vertexColor, excludePrims, colliderMap, blendshape);
         psi.ArgumentList.Add(glb); psi.ArgumentList.Add(name); psi.ArgumentList.Add(outPath);
         return Run(psi);
     }
 
     // pack: python glb2cua_mold.py --pack <out> <glb1> <glb2> ...  (N models -> one switchable CUA)
-    private (int, string) RunEnginePack(List<string> glbs, string outPath, double height, bool normalize, double yaw, double px, double py, double pz, int animIndex, bool forceOpaque, string ovr, string collider, int texAuxMax, string texSlim, bool pingpong, bool vertexColor)
+    private (int, string, string) RunEnginePack(List<string> glbs, string outPath, double height, bool normalize, double yaw, double px, double py, double pz, int animIndex, bool forceOpaque, string ovr, string collider, int texAuxMax, string texSlim, bool pingpong, bool vertexColor)
     {
-        if (!EngineReady(out var useExe)) return (-1, L.I.T("err_engine"));
+        if (!EngineReady(out var useExe)) return (-1, L.I.T("err_engine"), "");
         var psi = NewEnginePsi(useExe, height, normalize, yaw, px, py, pz, animIndex, forceOpaque, ovr, collider, texAuxMax, texSlim, pingpong, vertexColor);
         psi.ArgumentList.Add("--pack"); psi.ArgumentList.Add(outPath);
         foreach (var g in glbs) psi.ArgumentList.Add(g);
@@ -1307,10 +1555,10 @@ public partial class MainWindow : FluentWindow
     }
 
     // --anims: one glb with N clips -> one bundle with N switchable prefabs (VAM "Asset name" switches at runtime)
-    private (int, string) RunEngineAnims(string glb, string outPath, double height, bool normalize, double yaw, double px, double py, double pz, bool forceOpaque, string ovr, string collider, int texAuxMax, string texSlim, bool pingpong, bool vertexColor, string excludePrims)
+    private (int, string, string) RunEngineAnims(string glb, string outPath, double height, bool normalize, double yaw, double px, double py, double pz, bool forceOpaque, string ovr, string collider, int texAuxMax, string texSlim, bool pingpong, bool vertexColor, string excludePrims, string colliderMap, bool blendshape)
     {
-        if (!EngineReady(out var useExe)) return (-1, L.I.T("err_engine"));
-        var psi = NewEnginePsi(useExe, height, normalize, yaw, px, py, pz, 0, forceOpaque, ovr, collider, texAuxMax, texSlim, pingpong, vertexColor, excludePrims);
+        if (!EngineReady(out var useExe)) return (-1, L.I.T("err_engine"), "");
+        var psi = NewEnginePsi(useExe, height, normalize, yaw, px, py, pz, 0, forceOpaque, ovr, collider, texAuxMax, texSlim, pingpong, vertexColor, excludePrims, colliderMap, blendshape);
         psi.ArgumentList.Add("--anims"); psi.ArgumentList.Add(outPath); psi.ArgumentList.Add(glb);
         return Run(psi);
     }
