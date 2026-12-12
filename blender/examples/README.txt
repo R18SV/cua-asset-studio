@@ -12,5 +12,7 @@ Offline verification confirmed:
 - One mesh, MeshFilter, MeshRenderer, and Standard material are present.
 - The material references the embedded base-color and metallic-gloss textures.
 
-The bundle has not been loaded in VaM in this environment. Offline inspection
-does not establish runtime compatibility.
+The bundle was loaded through a CustomUnityAsset atom in VaM 1.22.0.13. The
+embedded textured-cube prefab rendered with its checker base-color texture.
+This runtime smoke test does not validate every material channel, transparency
+mode, collider, or other VaM version.

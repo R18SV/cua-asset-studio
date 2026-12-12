@@ -116,9 +116,10 @@ pinned `glb2cua` backend and Unity Mold; on first use it installs Python
 dependencies automatically. It exports only the active mesh and writes the
 `.assetbundle` to the Windows Desktop without overwriting existing files.
 Before publishing, it validates the actual bundle's Unity version, Standard
-shader, mesh/material links, and texture references. These offline checks do not
-replace loading the bundle in the target VaM installation. See
-[the Blender guide](blender/README.txt) for setup and limitations.
+shader, mesh/material links, and texture references. The textured-cube sample
+was also loaded and rendered in VaM 1.22.0.13; this is a runtime smoke test,
+not exhaustive compatibility coverage. See [the Blender guide](blender/README.txt)
+for setup and limitations.
 
 ---
 

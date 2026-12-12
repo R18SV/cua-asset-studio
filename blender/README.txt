@@ -48,8 +48,10 @@ offline validator opens the result with UnityPy and checks the AssetBundle
 signature, Unity version, Standard shader, mesh components, material
 assignments, and texture references. This is stronger than checking that GLB
 export succeeded, but it does not prove that VaM can load or render the bundle.
-The generated bundle still needs to be loaded in the target VaM 1.x install.
-This environment has not performed that in-app runtime check.
+The textured-cube prototype was loaded through a CustomUnityAsset atom in
+VaM 1.22.0.13; its embedded textured-cube prefab rendered in the scene. This
+smoke test does not verify every material channel, transparency mode, collider,
+or other VaM version.
 
 Materials and limits
 --------------------
