@@ -4,6 +4,8 @@ obj/
 *.user
 *.suo
 .vs/
+__pycache__/
+*.py[cod]
 
 # Local machine config (paths to the conversion engine, output dirs).
 # Copy config.example.json -> config.json and fill in your own paths.
@@ -15,6 +17,7 @@ settings.json
 # Publish / release artifacts
 publish/
 *.zip
+!blender/vam_cua_exporter.zip
 
 # Release-channel marketing drafts (kept local, not part of the source)
 Discord announcement.txt

@@ -22,7 +22,7 @@ CUA Asset Studio is the desktop front-end of the [Shadow Venom](https://r18sv.gi
 - **Colliders** — none / box / convex / mesh, with a perf warning when a mesh collider would be too heavy for VAM physics.
 - **Batch conversion** — convert many models at once, or pack several models into one switchable CUA.
 - **Multi-language UI** — English, 한국어, 日本語, 繁體中文 (live switch, no restart).
-- **Blender bridge** — an optional Blender add-on (`blender/`) exports directly to the app's drop folder.
+- **Blender CUA exporter** — a Blender 3.6/4.x add-on (`blender/`) bundles `glb2cua` and its Unity Mold, then exports static meshes directly to `.assetbundle` without opening Unity or Asset CUA Studio.
 
 ---
 
@@ -31,7 +31,7 @@ CUA Asset Studio is the desktop front-end of the [Shadow Venom](https://r18sv.gi
 - **Windows 10/11**
 - **[.NET 9 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/9.0)** (only if you run the framework-dependent build; the release ZIP is self-contained)
 - **[Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)** (pre-installed on current Windows)
-- The **[`glb2cua`](https://github.com/R18SV/glb2cua) conversion engine** (Python script or frozen `.exe`) for actually baking assets — preview, gizmo, and material editing all work without it.
+- The **[`glb2cua`](https://github.com/R18SV/glb2cua) conversion engine** for baking assets in Asset CUA Studio. The Blender add-on includes a pinned engine and Mold.
 
 ---
 
@@ -102,8 +102,24 @@ web/
   vendor/                   three.js, GLTFLoader, OBJLoader, OrbitControls, TransformControls
   renlexi.obj              human scale reference
 blender/
-  vam_cua_export.py        optional Blender export bridge
+  vam_cua_export.py        Blender-to-CUA add-on
+  vam_cua_exporter.zip    add-on, conversion engine, Mold, and guide
+  backend/                 pinned glb2cua engine, Mold, and offline validators
+  README.txt               setup, compatibility notes, and limitations
 ```
+
+### Direct export from Blender
+
+Install `blender/vam_cua_exporter.zip`, select one mesh in Object Mode, and click
+the export button in the 3D View's **VaM Tools** sidebar. The add-on includes a
+pinned `glb2cua` backend and Unity Mold; on first use it installs Python
+dependencies automatically. It exports only the active mesh and writes the
+`.assetbundle` to the Windows Desktop without overwriting existing files.
+Before publishing, it validates the actual bundle's Unity version, Standard
+shader, mesh/material links, and texture references. The textured-cube sample
+was also loaded and rendered in VaM 1.22.0.13; this is a runtime smoke test,
+not exhaustive compatibility coverage. See [the Blender guide](blender/README.txt)
+for setup and limitations.
 
 ---
 
@@ -112,6 +128,7 @@ blender/
 - [three.js](https://threejs.org/) — MIT
 - [WPF-UI](https://github.com/lepoco/wpfui) — MIT
 - [Microsoft.Web.WebView2](https://learn.microsoft.com/microsoft-edge/webview2/) — see Microsoft's license
+- [glb2cua](https://github.com/R18SV/glb2cua) and its bundled Unity Mold — MIT; source revision is recorded in `blender/backend/UPSTREAM_COMMIT.txt`.
 
 ## License
 
