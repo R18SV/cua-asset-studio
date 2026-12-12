@@ -9,10 +9,8 @@ Install
 -------
 
 1. In Blender, open Edit > Preferences > Add-ons > Install from Disk.
-2. Select vam_cua_exporter.zip (or the Python file), then enable the add-on.
-3. In the add-on preferences, set either the glb2cua_mold.py script and Python
-   executable, or a frozen glb2cua executable. Set the compatible Unity Mold
-   path if the engine does not find it automatically. This setup is needed once.
+2. Select vam_cua_exporter.zip, then enable the add-on. Install the ZIP rather
+   than the standalone .py file; the ZIP contains the converter and Mold.
 
 Export
 ------
@@ -23,38 +21,58 @@ Export
 
 The add-on exports the active mesh with its current transforms and evaluated
 modifiers. It does not merge objects, normalize scale, or create colliders.
-Conversion runs in the background so Blender remains responsive. Press Esc to
-cancel. A detailed preflight report is saved in a Blender Text datablock, and a
-conversion log is saved beside the output bundle.
+The first export installs the converter's Python dependencies into Blender's
+user configuration folder; an internet connection is required for this step.
+No separate Python or Unity installation is required. Later exports reuse the
+installed dependencies. Conversion runs in the background so Blender remains
+responsive. Press Esc to cancel. A detailed preflight report is saved in a
+Blender Text datablock, and a conversion log is saved beside the output bundle.
+
+The export is published to the Desktop only after the backend completes and
+offline bundle validation passes. If conversion or validation fails, inspect
+the .log file beside the expected output.
+
+Bundled backend and compatibility
+---------------------------------
+
+The add-on vendors
+[glb2cua](https://github.com/R18SV/glb2cua) at revision
+c55f379a15f519ea80548194347942b0e4d59a2b, including its Mold.assetbundle and
+MIT license. The Mold is checked before conversion with the upstream verifier.
+It reports Unity 2018.1.9f2, contains embedded TypeTrees, and includes the
+Unity Standard metallic and Standard Specular shaders. The exact Unity version
+is also checked in each generated bundle.
+
+The backend creates a genuine Unity AssetBundle without launching Unity. Its
+offline validator opens the result with UnityPy and checks the AssetBundle
+signature, Unity version, Standard shader, mesh components, material
+assignments, and texture references. This is stronger than checking that GLB
+export succeeded, but it does not prove that VaM can load or render the bundle.
+The generated bundle still needs to be loaded in the target VaM 1.x install.
+This environment has not performed that in-app runtime check.
 
 Materials and limits
 --------------------
 
-The add-on exports a GLB with embedded images and delegates Unity material and
-AssetBundle creation to glb2cua. The converter's Unity Mold determines the
-Unity and shader compatibility. Principled BSDF materials with supported glTF
-connections are preferred. Unsupported or incomplete materials block export;
-partially supported connections are identified in the report. Procedural
-materials are not automatically baked. Blender's glTF metallic-roughness
-export uses the glTF channel convention; the backend maps it to Unity Standard.
-AO is not baked or exported as an independent map. The add-on does not promise
-support for arbitrary shader graphs, separate UV channels, or advanced glass.
+Principled BSDF materials with glTF-compatible connections are exported with
+embedded textures. The converter maps base color, normal, metallic/roughness,
+emission, and opaque/mask/blend alpha modes to Unity Standard. glTF's green
+roughness and blue metallic channels are packed into Unity's metallic-gloss
+map convention. Unsupported or incomplete material graphs block export;
+partially supported connections are detailed in the preflight report.
 
-The add-on verifies that the generated file is non-empty and has a recognized
-Unity AssetBundle signature. This is not proof that the bundle loads or renders
-correctly in VaM. Use a glb2cua Mold verified for the target VaM 1.x Unity
-version (Unity 2018.1.9f2), then test the resulting bundle in the target VaM
-installation. No actual VaM runtime test is performed by the add-on.
+Procedural materials are not automatically baked. AO is not baked or exported
+as an independent map. Arbitrary shader graphs, extra UV channels, and
+advanced glass are not guaranteed to match Blender.
 
 Troubleshooting
 ---------------
 
-- "Set either the glb2cua script..." — configure the engine in Add-on
-  Preferences, then retry.
+- First export fails while installing dependencies — check internet access and
+  inspect the .log file; Blender's bundled Python installs the packages.
 - Export is disabled — select a mesh object in Object Mode.
 - Preflight stops the export — open the "CUA Export Report" Text datablock and
   address the listed missing textures, UVs, or unsupported material graphs.
 - Conversion failed — inspect the .log file beside the expected Desktop output.
-- The bundle signature passed but VaM rejects it — verify the Unity Mold and
-  test compatibility with the actual VaM version. A signature check is not a
-  runtime validation.
+- Offline validation passed but VaM rejects it — offline checks do not replace
+  an actual load test; verify compatibility in the target VaM installation.

@@ -1,21 +1,23 @@
 bl_info = {
     "name": "Virt-A-Mate CUA Exporter",
     "author": "Shadow Venom",
-    "version": (1, 0, 0),
+    "version": (1, 1, 0),
     "blender": (3, 6, 0),
     "location": "View3D > Sidebar > VaM Tools",
     "description": "Export static Blender geometry directly to a VaM CUA using glb2cua",
     "category": "Import-Export",
 }
 
+import hashlib
 import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
+import zipfile
 
 import bpy
-from bpy.props import StringProperty
 from bpy.types import AddonPreferences, Operator, Panel
 
 
@@ -37,11 +39,31 @@ _SUPPORTED_UPSTREAM_NODES = {
     "VALUE",
 }
 _BUNDLE_SIGNATURES = (b"UnityFS", b"UnityRaw", b"UnityWeb")
+_BACKEND_COMMIT = "c55f379a15f519ea80548194347942b0e4d59a2b"
+_BACKEND_FILES = (
+    "glb2cua_mold.py",
+    "Mold.assetbundle",
+    "verify_mold.py",
+    "verify_assetbundle.py",
+    "prepare.py",
+    "requirements.txt",
+    "LICENSE",
+    "UPSTREAM_COMMIT.txt",
+)
 
 
-def _prefs(context):
-    addon = context.preferences.addons.get(__name__)
-    return addon.preferences if addon else None
+def _check_backend_revision(backend_dir):
+    revision_path = os.path.join(backend_dir, "UPSTREAM_COMMIT.txt")
+    try:
+        with open(revision_path, "r", encoding="ascii") as revision_file:
+            revision = revision_file.read().strip()
+    except OSError as exc:
+        raise RuntimeError("Could not read the bundled backend revision: %s" % exc)
+    if revision != _BACKEND_COMMIT:
+        raise RuntimeError(
+            "Bundled glb2cua revision mismatch: %s (expected %s)."
+            % (revision or "missing", _BACKEND_COMMIT)
+        )
 
 
 def _get_export_objects(context):
@@ -255,6 +277,8 @@ def _material_overrides(objects):
                     if strength is not None and not strength.is_linked:
                         values.append(float(strength.default_value))
             properties = {}
+            if hasattr(material, "use_backface_culling"):
+                properties["twoSided"] = not material.use_backface_culling
             if values and all(abs(value - values[0]) < 1e-6 for value in values) and abs(values[0] - 1.0) > 1e-6:
                 properties["normalScale"] = values[0]
             if emission_strengths and all(
@@ -482,28 +506,82 @@ def _output_paths(context):
     return name, bundle, os.path.splitext(bundle)[0] + ".log"
 
 
-def _engine_command(preferences):
-    if preferences is None:
-        raise RuntimeError("Enable the add-on and configure glb2cua in Add-on Preferences.")
-    executable = bpy.path.abspath(preferences.engine_exe.strip()) if preferences.engine_exe.strip() else ""
-    script = bpy.path.abspath(preferences.engine_script.strip()) if preferences.engine_script.strip() else ""
-    mold = bpy.path.abspath(preferences.mold_path.strip()) if preferences.mold_path.strip() else ""
-    if executable:
-        if not os.path.isfile(executable):
-            raise RuntimeError("Configured conversion engine executable does not exist: " + executable)
-        command = [executable]
-        cwd = os.path.dirname(executable)
-    elif script:
-        if not os.path.isfile(script):
-            raise RuntimeError("Configured glb2cua script does not exist: " + script)
-        python = preferences.python_path.strip() or "python"
-        command = [bpy.path.abspath(python) if os.path.dirname(python) else python, script]
-        cwd = os.path.dirname(script)
-    else:
-        raise RuntimeError("Set either the glb2cua script or a frozen engine executable in Add-on Preferences.")
-    if mold and not os.path.isfile(mold):
-        raise RuntimeError("Configured Unity Mold bundle does not exist: " + mold)
-    return command, cwd, mold
+def _backend_root():
+    source_root = os.path.dirname(os.path.abspath(__file__))
+    backend_dir = os.path.join(source_root, "backend")
+    if all(os.path.isfile(os.path.join(backend_dir, name)) for name in _BACKEND_FILES):
+        _check_backend_revision(backend_dir)
+        return backend_dir
+
+    loader = globals().get("__loader__")
+    archive_path = getattr(loader, "archive", None)
+    if not archive_path or not os.path.isfile(archive_path):
+        raise RuntimeError(
+            "Bundled glb2cua files are missing. Install the complete "
+            "vam_cua_exporter.zip package, not only the .py file."
+        )
+
+    config_dir = bpy.utils.user_resource(
+        "CONFIG",
+        path="vam_cua_exporter",
+        create=True,
+    )
+    if not config_dir:
+        raise RuntimeError("Could not create the Blender user configuration folder.")
+    backend_dir = os.path.join(config_dir, "backend", _BACKEND_COMMIT)
+    os.makedirs(backend_dir, exist_ok=True)
+    with zipfile.ZipFile(archive_path, "r") as package:
+        for name in _BACKEND_FILES:
+            member = "backend/" + name
+            try:
+                content = package.read(member)
+            except KeyError:
+                raise RuntimeError("Add-on ZIP is missing bundled backend file: " + member)
+            destination = os.path.join(backend_dir, name)
+            digest = hashlib.sha256(content).hexdigest()
+            if os.path.isfile(destination):
+                with open(destination, "rb") as current:
+                    if hashlib.sha256(current.read()).hexdigest() == digest:
+                        continue
+            temporary = destination + ".tmp"
+            with open(temporary, "wb") as target:
+                target.write(content)
+            os.replace(temporary, destination)
+    _check_backend_revision(backend_dir)
+    return backend_dir
+
+
+def _backend_paths():
+    backend_dir = _backend_root()
+    paths = {
+        "root": backend_dir,
+        "engine": os.path.join(backend_dir, "glb2cua_mold.py"),
+        "mold": os.path.join(backend_dir, "Mold.assetbundle"),
+        "mold_verifier": os.path.join(backend_dir, "verify_mold.py"),
+        "bundle_verifier": os.path.join(backend_dir, "verify_assetbundle.py"),
+        "prepare": os.path.join(backend_dir, "prepare.py"),
+        "requirements": os.path.join(backend_dir, "requirements.txt"),
+    }
+    missing = [path for path in paths.values() if path != backend_dir and not os.path.isfile(path)]
+    if missing:
+        raise RuntimeError("Bundled conversion backend is incomplete: " + ", ".join(missing))
+    if not sys.executable or not os.path.isfile(sys.executable):
+        raise RuntimeError("Blender's bundled Python executable could not be located.")
+    config_dir = bpy.utils.user_resource(
+        "CONFIG",
+        path="vam_cua_exporter",
+        create=True,
+    )
+    if not config_dir:
+        raise RuntimeError("Could not create the Blender user configuration folder.")
+    paths["python"] = sys.executable
+    paths["dependencies"] = os.path.join(
+        config_dir,
+        "runtime",
+        _BACKEND_COMMIT,
+        "py%d%d" % (sys.version_info.major, sys.version_info.minor),
+    )
+    return paths
 
 
 def _valid_assetbundle(path):
@@ -517,39 +595,18 @@ def _valid_assetbundle(path):
 class ACUA_Preferences(AddonPreferences):
     bl_idname = __name__
 
-    engine_script: StringProperty(
-        name="glb2cua script",
-        subtype="FILE_PATH",
-        description="Path to glb2cua_mold.py; leave empty when using the frozen executable",
-    )
-    engine_exe: StringProperty(
-        name="Frozen engine executable",
-        subtype="FILE_PATH",
-        description="Optional standalone glb2cua executable; takes precedence over the script",
-    )
-    python_path: StringProperty(
-        name="Python executable",
-        default="python",
-        description="Python launcher used to run glb2cua_mold.py",
-    )
-    mold_path: StringProperty(
-        name="Unity Mold bundle",
-        subtype="FILE_PATH",
-        description="Optional explicit Mold.assetbundle; blank uses the engine's adjacent default",
-    )
     def draw(self, context):
         layout = self.layout
-        layout.label(text="The bundle format and shaders come from glb2cua's Unity Mold.")
-        layout.prop(self, "engine_script")
-        layout.prop(self, "engine_exe")
-        layout.prop(self, "python_path")
-        layout.prop(self, "mold_path")
+        layout.label(text="Bundled glb2cua engine and Unity Mold are managed automatically.")
+        layout.label(text="Backend revision: " + _BACKEND_COMMIT[:12])
+        layout.label(text="Python dependencies install on first export; internet is required once.")
+        layout.label(text="Mold and generated bundles are checked for Unity 2018.1.9f2.")
 
 
 class ACUA_OT_export(Operator):
     bl_idname = "vam_cua.export"
     bl_label = "Export CUA"
-    bl_description = "Export static geometry to GLB and run the configured glb2cua conversion engine"
+    bl_description = "Convert the active mesh to a Unity 2018.1.9f2 CUA using the bundled backend"
     bl_options = {"REGISTER"}
 
     def _cleanup(self, context):
@@ -579,6 +636,41 @@ class ACUA_OT_export(Operator):
         if report:
             report.write("\n" + text + "\n")
 
+    def _launch_phase(self, context, phase, command):
+        self._phase = phase
+        self._process = subprocess.Popen(
+            command,
+            cwd=self._paths["root"],
+            env=self._env,
+            stdin=subprocess.DEVNULL,
+            stdout=self._log_handle,
+            stderr=subprocess.STDOUT,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        labels = {
+            "prepare": "Preparing converter and verifying Unity Mold",
+            "convert": "Converting GLB to CUA",
+            "validate": "Validating generated AssetBundle",
+        }
+        context.workspace.status_text_set(
+            "%s: %s (Esc cancels)" % (labels[phase], self._name)
+        )
+
+    def _read_log_tail(self):
+        if self._log_handle:
+            self._log_handle.flush()
+        try:
+            with open(self._log_path, "r", encoding="utf-8", errors="replace") as log:
+                return log.read()[-6000:].strip()
+        except OSError as exc:
+            return "Could not read conversion log: %s" % exc
+
+    def _fail(self, context, reason):
+        self._finish_report(reason + "\n" + self._read_log_tail())
+        self._cleanup_and_report(context)
+        self.report({"ERROR"}, reason + " See the conversion log.")
+        return {"CANCELLED"}
+
     def execute(self, context):
         self._process = None
         self._timer = None
@@ -586,7 +678,10 @@ class ACUA_OT_export(Operator):
         self._temp_dir = None
         self._glb_path = None
         self._bundle_path = None
+        self._staging_bundle = None
+        self._log_path = None
         self._report_name = None
+        self._phase = None
 
         report, stats, objects = _scan_scene(context)
         self._report_name = _store_report(report)
@@ -594,49 +689,57 @@ class ACUA_OT_export(Operator):
             self.report({"ERROR"}, "Export stopped by preflight. See Text datablock '%s'." % self._report_name)
             return {"CANCELLED"}
 
-        preferences = _prefs(context)
         try:
-            command, cwd, mold = _engine_command(preferences)
-            name, self._bundle_path, log_path = _output_paths(context)
+            self._paths = _backend_paths()
+            name, self._bundle_path, self._log_path = _output_paths(context)
         except (OSError, RuntimeError) as exc:
             self.report({"ERROR"}, str(exc))
             return {"CANCELLED"}
+        self._name = name
+        self._expected_textures = stats["textures"] > 0
 
         if stats["yellow"]:
             self.report({"WARNING"}, "Some materials are partially supported; details are in the preflight report.")
         try:
-            self._temp_dir = tempfile.mkdtemp(prefix="vam_cua_")
+            self._temp_dir = tempfile.mkdtemp(
+                prefix=".vam_cua_",
+                dir=os.path.dirname(self._bundle_path),
+            )
             self._glb_path = os.path.join(self._temp_dir, name + ".glb")
+            self._staging_bundle = os.path.join(self._temp_dir, name + ".assetbundle")
             _export_glb(context, objects, self._glb_path)
-            env = os.environ.copy()
-            env.update({
+            self._env = os.environ.copy()
+            self._env.update({
                 "NORMALIZE": "0",
                 "COLLIDER": "none",
                 "TWO_SIDED": "off",
                 "PYTHONIOENCODING": "utf-8",
+                "MOLD": self._paths["mold"],
+                "PYTHONPATH": self._paths["dependencies"] + (
+                    os.pathsep + os.environ["PYTHONPATH"] if os.environ.get("PYTHONPATH") else ""
+                ),
             })
-            if mold:
-                env["MOLD"] = mold
-            elif "MOLD" in env:
-                env.pop("MOLD")
-            env.pop("COLLIDER_MAP", None)
+            self._env.pop("COLLIDER_MAP", None)
             overrides = _material_overrides(objects)
             if overrides:
                 overrides_path = os.path.join(self._temp_dir, "material_overrides.json")
                 with open(overrides_path, "w", encoding="utf-8") as overrides_file:
                     json.dump({"materials": overrides}, overrides_file)
-                env["OVERRIDES"] = overrides_path
+                self._env["OVERRIDES"] = overrides_path
             else:
-                env.pop("OVERRIDES", None)
-            self._log_handle = open(log_path, "w", encoding="utf-8")
-            self._process = subprocess.Popen(
-                command + [self._glb_path, name, self._bundle_path],
-                cwd=cwd,
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=self._log_handle,
-                stderr=subprocess.STDOUT,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                self._env.pop("OVERRIDES", None)
+            self._log_handle = open(self._log_path, "w", encoding="utf-8")
+            self._launch_phase(
+                context,
+                "prepare",
+                [
+                    self._paths["python"],
+                    self._paths["prepare"],
+                    self._paths["mold"],
+                    self._paths["requirements"],
+                    self._paths["dependencies"],
+                    self._paths["mold_verifier"],
+                ],
             )
         except (OSError, RuntimeError, ValueError) as exc:
             self._finish_report("Export failed: %s" % exc)
@@ -646,8 +749,11 @@ class ACUA_OT_export(Operator):
 
         self._timer = context.window_manager.event_timer_add(0.5, window=context.window)
         context.window_manager.modal_handler_add(self)
-        context.workspace.status_text_set("Converting CUA: %s (Esc cancels)" % name)
-        self.report({"INFO"}, "Converting in the background. Output: " + self._bundle_path)
+        self.report(
+            {"INFO"},
+            "Preparing the bundled backend; first export installs its Python dependencies. Output: "
+            + self._bundle_path,
+        )
         return {"RUNNING_MODAL"}
 
     def modal(self, context, event):
@@ -659,9 +765,9 @@ class ACUA_OT_export(Operator):
                 except subprocess.TimeoutExpired:
                     self._process.kill()
                     self._process.wait()
-            self._finish_report("Conversion cancelled by user.")
+            self._finish_report("Export cancelled during %s." % (self._phase or "startup"))
             self._cleanup_and_report(context)
-            self.report({"WARNING"}, "Conversion cancelled.")
+            self.report({"WARNING"}, "CUA export cancelled.")
             return {"CANCELLED"}
         if event.type != "TIMER":
             return {"PASS_THROUGH"}
@@ -671,33 +777,69 @@ class ACUA_OT_export(Operator):
         return_code = self._process.returncode
         if self._log_handle:
             self._log_handle.flush()
-            self._log_handle.close()
-            self._log_handle = None
+        if return_code != 0:
+            return self._fail(
+                context,
+                "%s phase failed with exit code %s." % (self._phase.capitalize(), return_code),
+            )
+
         try:
-            with open(os.path.splitext(self._bundle_path)[0] + ".log", "r", encoding="utf-8", errors="replace") as log:
-                log_tail = log.read()[-6000:].strip()
-        except OSError as exc:
-            log_tail = "Could not read conversion log: %s" % exc
+            if self._phase == "prepare":
+                self._launch_phase(
+                    context,
+                    "convert",
+                    [
+                        self._paths["python"],
+                        self._paths["engine"],
+                        self._glb_path,
+                        self._name,
+                        self._staging_bundle,
+                    ],
+                )
+                return {"RUNNING_MODAL"}
+            if self._phase == "convert":
+                self._launch_phase(
+                    context,
+                    "validate",
+                    [
+                        self._paths["python"],
+                        self._paths["bundle_verifier"],
+                        self._staging_bundle,
+                        "1" if self._expected_textures else "0",
+                    ],
+                )
+                return {"RUNNING_MODAL"}
+            if self._phase != "validate":
+                return self._fail(context, "Unexpected export phase: %s." % self._phase)
+            if not _valid_assetbundle(self._staging_bundle):
+                return self._fail(
+                    context,
+                    "Offline validation passed, but the output lacks a recognized AssetBundle signature.",
+                )
+            os.rename(self._staging_bundle, self._bundle_path)
+        except (OSError, RuntimeError, ValueError) as exc:
+            return self._fail(context, "Could not complete %s phase: %s." % (self._phase, exc))
 
-        if return_code == 0 and _valid_assetbundle(self._bundle_path):
-            self._finish_report("Conversion succeeded. AssetBundle header and output file were verified.\nOutput: %s\nLog: %s"
-                                % (self._bundle_path, os.path.splitext(self._bundle_path)[0] + ".log"))
-            self._cleanup_and_report(context)
-            self.report({"INFO"}, "CUA created and bundle signature verified: " + self._bundle_path)
-            if log_tail:
-                warnings = [line.strip() for line in log_tail.splitlines()
-                            if "UNSUPPORTED:" in line or "LOSSY:" in line]
-                if warnings:
-                    self.report({"WARNING"}, "Converter reported data loss. See the conversion log.")
-            return {"FINISHED"}
-
-        reason = "Conversion engine exited with code %s." % return_code
-        if return_code == 0:
-            reason += " Output is missing, empty, or does not have a recognized Unity AssetBundle signature."
-        self._finish_report(reason + "\n" + log_tail)
+        log_tail = self._read_log_tail()
+        self._finish_report(
+            "CUA conversion and offline structural validation succeeded for Unity 2018.1.9f2.\n"
+            "VaM runtime loading was not tested by this exporter.\n"
+            "Output: %s\nLog: %s" % (self._bundle_path, self._log_path)
+        )
         self._cleanup_and_report(context)
-        self.report({"ERROR"}, reason + " See the conversion log for details.")
-        return {"CANCELLED"}
+        self.report(
+            {"INFO"},
+            "CUA created and offline-validated; VaM loading is not confirmed: " + self._bundle_path,
+        )
+        if log_tail:
+            warnings = [
+                line.strip()
+                for line in log_tail.splitlines()
+                if "UNSUPPORTED:" in line or "LOSSY:" in line
+            ]
+            if warnings:
+                self.report({"WARNING"}, "Converter reported data loss. See the conversion log.")
+        return {"FINISHED"}
 
 
 class ACUA_PT_exporter(Panel):
@@ -709,9 +851,10 @@ class ACUA_PT_exporter(Panel):
 
     def draw(self, context):
         layout = self.layout
-        preferences = _prefs(context)
         active_mesh = context.active_object and context.active_object.type == "MESH"
         layout.label(text="Select a mesh object, then export it to your Desktop.")
+        layout.label(text="Bundled converter and Unity 2018.1.9f2 Mold.")
+        layout.label(text="First export installs Python dependencies; internet required once.")
         row = layout.row()
         row.enabled = bool(active_mesh)
         row.operator(
@@ -721,8 +864,6 @@ class ACUA_PT_exporter(Panel):
         )
         if active_mesh:
             layout.label(text="Output: Desktop (existing files are preserved)")
-        if not preferences or (not preferences.engine_script and not preferences.engine_exe):
-            layout.label(text="Set glb2cua once in add-on preferences.", icon="ERROR")
 
 
 _CLASSES = (
