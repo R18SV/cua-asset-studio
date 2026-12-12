@@ -22,7 +22,7 @@ CUA Asset Studio is the desktop front-end of the [Shadow Venom](https://r18sv.gi
 - **Colliders** — none / box / convex / mesh, with a perf warning when a mesh collider would be too heavy for VAM physics.
 - **Batch conversion** — convert many models at once, or pack several models into one switchable CUA.
 - **Multi-language UI** — English, 한국어, 日本語, 繁體中文 (live switch, no restart).
-- **Blender bridge** — an optional Blender add-on (`blender/`) exports directly to the app's drop folder.
+- **Blender CUA exporter** — an optional Blender 3.6/4.x add-on (`blender/`) exports static geometry and runs `glb2cua` directly, without opening Asset CUA Studio.
 
 ---
 
@@ -102,8 +102,20 @@ web/
   vendor/                   three.js, GLTFLoader, OBJLoader, OrbitControls, TransformControls
   renlexi.obj              human scale reference
 blender/
-  vam_cua_export.py        optional Blender export bridge
+  vam_cua_export.py        direct static Blender-to-CUA exporter
+  vam_cua_exporter.zip    installable add-on and guide
+  README.txt               add-on setup, compatibility notes and limitations
 ```
+
+### Direct export from Blender
+
+Install `blender/vam_cua_exporter.zip`, configure the `glb2cua` engine once in
+add-on preferences, select one mesh in Object Mode, and click the export button
+in the 3D View's **VaM Tools** sidebar. The `.assetbundle` is saved to the
+Windows Desktop without overwriting an existing file. This simple workflow
+exports only the active mesh; it does not merge objects, normalize scale, or
+create colliders. See [the Blender guide](blender/README.txt) for setup and
+material/backend compatibility limitations.
 
 ---
 
